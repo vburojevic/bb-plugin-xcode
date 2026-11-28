@@ -57,6 +57,8 @@ export interface CollectorDeps {
   scanPaths?(): readonly string[];
   /** Oldest manifest entry worth folding (matches retention cutoff). */
   notBefore?: () => number | null;
+  /** Optional clock for fresh post-I/O timestamps during multi-second bundle sweeps. */
+  now?: () => number;
 }
 
 /**
@@ -582,12 +584,13 @@ export class Collector {
         }
         this.bundleAttempts.delete(bundle);
 
+        const foldNow = this.deps.now ? Math.max(now, this.deps.now()) : now;
         const folded = this.deps.engine.foldBundle(
           bundle,
           parsed.build,
           parsed.summary ? { ...parsed.summary, tests: [] } : null,
           parsed.tests,
-          now,
+          foldNow,
           host,
           ownerOf(bundle),
         );

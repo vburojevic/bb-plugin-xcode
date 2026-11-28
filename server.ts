@@ -359,6 +359,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       log,
       dataDir,
       notBefore: () => Date.now() - current.retentionDays * 86_400_000,
+      now: Date.now,
     },
     current,
   );

@@ -311,6 +311,7 @@ export class RemoteWatch {
           signal,
         ),
         scanPaths: () => this.deps.scopePaths(hostId),
+        now: this.now,
       },
       { scanProjects: settings.scanProjects, extraRoots: [] },
     );
