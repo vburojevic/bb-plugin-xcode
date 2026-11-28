@@ -102,10 +102,12 @@ export function RunLog({
     });
   }, [runs]);
 
-  const liveNow = runs.some(isActive);
   const nowRuns = runs.filter((run) => isActive(run) || pinnedIds.has(run.id));
   const done = runs.filter((run) => !isActive(run) && !pinnedIds.has(run.id));
-  const now = useNow(liveNow);
+  // Settled rows only need a 60s clock for day groups and relative timestamps;
+  // active rows run their own 1s timer inside `NowRow` so a build in progress
+  // does not re-render 100 settled history rows every second.
+  const minuteNow = useNow(false);
 
   return (
     <div className="flex flex-col">
@@ -115,7 +117,6 @@ export function RunLog({
             <NowRow
               key={run.id}
               run={run}
-              now={now}
               selected={run.id === selectedId}
               onSelect={onSelect}
             />
@@ -123,7 +124,7 @@ export function RunLog({
         </section>
       ) : null}
 
-      {groupByDay(done, now).map(({ label, rows }) => (
+      {groupByDay(done, minuteNow).map(({ label, rows }) => (
         <Fragment key={label}>
           <h3 className="sticky top-0 z-10 bg-background/95 px-2.5 pb-1 pt-3 text-xs font-medium text-muted-foreground backdrop-blur-sm">
             {label}
@@ -133,7 +134,7 @@ export function RunLog({
               <li key={run.id}>
                 <LogRow
                   run={run}
-                  now={now}
+                  now={minuteNow}
                   selected={run.id === selectedId}
                   onSelect={onSelect}
                 />
@@ -166,17 +167,16 @@ function groupByDay(
  */
 function NowRow({
   run,
-  now,
   selected,
   onSelect,
 }: {
   run: RunSummary;
-  now: number;
   selected: boolean;
   onSelect: (id: string) => void;
 }) {
   const active = isActive(run);
   const finishing = run.status === "finishing";
+  const now = useNow(active && !finishing);
   const elapsed = active
     ? Math.max(0, (finishing ? (run.endedAt ?? now) : now) - run.startedAt)
     : run.durationMs;

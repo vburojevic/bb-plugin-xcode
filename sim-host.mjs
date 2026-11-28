@@ -39,14 +39,16 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { SharedAvccFanout } from "./sim-host-stream.mjs";
+import { MAX_FRAME_BYTES, SharedAvccFanout } from "./sim-host-stream.mjs";
 
 export const SECRET_HEADER = "x-xcode-simulators-key";
 export const INTERNAL_AVCC_HEADER = "x-xcode-simulators-internal-avcc";
 export const MAX_CONTROL_BODY_BYTES = 4096;
 export const MAX_SCRUBBED_JSON_BYTES = 8 * 1024 * 1024;
 export const MAX_PIXEL_RESPONSES = 4;
+export const MAX_SNAPSHOT_RESPONSES = 2;
 export const AVCC_UPSTREAM_HEADERS_TIMEOUT_MS = 5_000;
+export const SNAPSHOT_TIMEOUT_MS = 5_000;
 
 /**
  * Routes that are 404 **unconditionally**, secret or not.
@@ -66,6 +68,7 @@ const ALLOW = [
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/stream\\.mjpeg$`) },
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/stream\\.avcc$`) },
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/stream-status$`) },
+  { method: "GET", pattern: new RegExp(`^/helper/${UDID}/snapshot\\.jpg$`) },
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/config$`) },
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/health$`) },
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/ax$`) },
@@ -92,6 +95,7 @@ const STREAM_ONLY = new RegExp(`^/helper/${UDID}/stream\\.(mjpeg|avcc)$`);
 const PIXEL_ROUTE = new RegExp(`^/helper/(${UDID})/stream\\.(mjpeg|avcc)$`);
 const AVCC_ROUTE = new RegExp(`^/helper/(${UDID})/stream\\.avcc$`);
 const STREAM_STATUS_ROUTE = new RegExp(`^/helper/(${UDID})/stream-status$`);
+const SNAPSHOT_ROUTE = new RegExp(`^/helper/(${UDID})/snapshot\\.jpg$`);
 
 export function isStreamRoute(path) {
   return STREAM_ONLY.test(path);
@@ -330,6 +334,7 @@ export function createFilteredServer(
   // the startup handshake, where the parent or a log collector might retain it.
   const internalKey = options.internalKey ?? randomBytes(32).toString("base64url");
   let activePixels = 0;
+  let activeSnapshots = 0;
   const viewersByDevice = new Map();
   let server;
 
@@ -428,7 +433,9 @@ export function createFilteredServer(
       return;
     }
     const status = STREAM_STATUS_ROUTE.exec(path);
-    const authorized = status !== null
+    const snapshot = SNAPSHOT_ROUTE.exec(path);
+    const masterOnly = status !== null || snapshot !== null;
+    const authorized = masterOnly
       ? secretMatches(headerSecret(req), secret)
       : authorize({
           path,
@@ -448,7 +455,7 @@ export function createFilteredServer(
     }
 
     if (status !== null) {
-      const udid = status[1];
+      const udid = status[1].toUpperCase();
       const body = JSON.stringify({
         ...fanout.status(udid),
         viewers: viewersByDevice.get(udid) ?? 0,
@@ -463,13 +470,68 @@ export function createFilteredServer(
       return;
     }
 
+    if (snapshot !== null) {
+      const udid = snapshot[1].toUpperCase();
+      if (typeof options.snapshotJpeg !== "function") {
+        refuse(res, 503, "Snapshot capture unavailable");
+        return;
+      }
+      if (activeSnapshots >= MAX_SNAPSHOT_RESPONSES) {
+        refuse(res, 503, "Too many simulator snapshots");
+        return;
+      }
+      activeSnapshots += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        activeSnapshots = Math.max(0, activeSnapshots - 1);
+      };
+      Promise.resolve()
+        .then(() => options.snapshotJpeg(udid))
+        .then((bytes) => {
+          if (res.writableEnded || res.destroyed) return;
+          const body = Buffer.isBuffer(bytes)
+            ? bytes
+            : bytes instanceof Uint8Array
+              ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+              : null;
+          if (body === null || body.byteLength === 0 || body.byteLength > MAX_FRAME_BYTES) {
+            refuse(res, 503, "Snapshot capture unavailable");
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "image/jpeg",
+            "Content-Length": String(body.byteLength),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          });
+          res.end(body);
+        })
+        .catch((error) => {
+          try {
+            onError(`snapshot failed: ${error instanceof Error ? error.stack : error}`);
+          } catch {
+            // Diagnostics never own capture lifetime.
+          }
+          if (res.writableEnded || res.destroyed) return;
+          if (res.headersSent) {
+            res.destroy();
+            return;
+          }
+          refuse(res, 503, "Snapshot capture failed");
+        })
+        .finally(release);
+      return;
+    }
+
     const pixel = PIXEL_ROUTE.exec(path);
     if (pixel !== null) {
       if (activePixels >= MAX_PIXEL_RESPONSES) {
         refuse(res, 503, "Too many simulator streams");
         return;
       }
-      const udid = pixel[1];
+      const udid = pixel[1].toUpperCase();
       activePixels += 1;
       viewersByDevice.set(udid, (viewersByDevice.get(udid) ?? 0) + 1);
       let released = false;
@@ -531,7 +593,7 @@ export function createFilteredServer(
   });
 
   server.maxHeadersCount = 32;
-  server.maxConnections = 16;
+  server.maxConnections = 64;
   server.headersTimeout = 10_000;
   // A first simulator boot can legitimately take three minutes.
   server.requestTimeout = 310_000;
@@ -658,6 +720,7 @@ async function main() {
   // entry, so it is resolved by path from the middleware's own directory.
   let addonLoaded = false;
   let addonError = null;
+  let nativeAddon = null;
   const addonPath = join(dirname(middlewarePath), "native", "serve-sim-native.node");
   if (!existsSync(addonPath)) {
     addonError = `not at ${addonPath}`;
@@ -665,6 +728,7 @@ async function main() {
     try {
       const addon = require(addonPath);
       addonLoaded = typeof addon.SimCapture === "function" && typeof addon.SimHID === "function";
+      if (addonLoaded) nativeAddon = addon;
       if (!addonLoaded) addonError = "loaded but exposes neither SimCapture nor SimHID";
     } catch (error) {
       addonError = error instanceof Error ? error.message : String(error);
@@ -679,12 +743,44 @@ async function main() {
     return;
   }
 
-  const middleware = simMiddleware({ basePath: "", device: undefined, proxyHelpers: false });
+  const snapshotJpeg =
+    nativeAddon !== null && typeof nativeAddon.SimCapture === "function"
+      ? async (udid) => {
+          const capture = new nativeAddon.SimCapture(udid, null);
+          if (typeof capture.snapshotJpeg !== "function") {
+            throw new Error("snapshotJpeg unavailable in native addon");
+          }
+          let timer = null;
+          try {
+            const timeout = new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error("snapshotJpeg timed out")), SNAPSHOT_TIMEOUT_MS);
+              timer.unref?.();
+            });
+            await Promise.race([capture.start(), timeout]);
+            return await Promise.race([capture.snapshotJpeg(), timeout]);
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+            try {
+              await capture.stop();
+            } catch {
+              // Best effort teardown.
+            }
+          }
+        }
+      : undefined;
+
+  const middleware = simMiddleware({
+    basePath: "",
+    device: undefined,
+    proxyHelpers: false,
+    allowExec: false,
+  });
   const server = createFilteredServer(
     middleware,
     secret,
     (line) => process.stderr.write(`[sim-host] ${line}\n`),
     streamToken,
+    { snapshotJpeg },
   );
 
   server.on("error", (error) => {

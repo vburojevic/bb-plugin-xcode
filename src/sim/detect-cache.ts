@@ -36,6 +36,7 @@ export type DetectResult =
 
 export class DetectCache {
   private entries = new Map<string, Entry>();
+  private generation = 0;
 
   constructor(
     private readonly detect: (request: DetectRequest) => Promise<DetectedProject>,
@@ -64,6 +65,14 @@ export class DetectCache {
     return { status: "ready", project: entry.value };
   }
 
+  /** Return a fresh non-null cached detection without starting a subprocess. */
+  peekFresh(request: DetectRequest): DetectedProject | null {
+    const entry = this.entries.get(this.keyOf(request));
+    if (entry === undefined || entry.value === null) return null;
+    if (this.now() - entry.at >= DETECT_TTL_MS) return null;
+    return entry.value;
+  }
+
   /** Await a detection. Only the run path does this — it is about to spend minutes anyway. */
   async resolve(request: DetectRequest): Promise<DetectedProject | null> {
     const key = this.keyOf(request);
@@ -72,15 +81,28 @@ export class DetectCache {
     return this.refresh(key, request);
   }
 
+  /** Force a fresh detection for one request, bypassing any cached value or cached failure. */
+  async refreshNow(request: DetectRequest): Promise<DetectedProject | null> {
+    const key = this.keyOf(request);
+    const existing = this.entries.get(key);
+    if (existing !== undefined && existing.inFlight === null) {
+      this.entries.delete(key);
+    }
+    return this.refresh(key, request);
+  }
+
   private refresh(key: string, request: DetectRequest): Promise<DetectedProject | null> {
     const existing = this.entries.get(key);
     if (existing?.inFlight != null) return existing.inFlight;
+    const gen = this.generation;
 
     const inFlight = this.detect(request)
       .then((project): DetectedProject | null => project)
       .catch((): DetectedProject | null => null)
       .then((value) => {
-        this.entries.set(key, { at: this.now(), value, inFlight: null });
+        if (this.generation === gen) {
+          this.entries.set(key, { at: this.now(), value, inFlight: null });
+        }
         try {
           this.onSettled();
         } catch {
@@ -97,8 +119,9 @@ export class DetectCache {
     return inFlight;
   }
 
-  /** Drop everything, e.g. when the project path setting changes. */
+  /** Drop everything, e.g. when the project path setting changes or onboarding writes files. */
   clear(): void {
+    this.generation += 1;
     this.entries.clear();
   }
 }

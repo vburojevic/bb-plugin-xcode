@@ -65,6 +65,10 @@ const REMOTE_IDLE_MS = 15_000;
 const HOSTS_TTL_MS = 60_000;
 /** How often the set of watched Macs is re-read. */
 const REMOTE_WATCH_RECONCILE_MS = 2_000;
+/** How often the probe loop refreshes projects and walks DerivedData roots. */
+const DISCOVER_EVERY_MS = 10 * 60_000;
+/** Backoff when `primaryHostId` is null or `system.config()` fails. */
+const HOST_ID_RETRY_MS = 30_000;
 
 const OPPORTUNISTIC_PRUNE_MS = 6 * 3_600_000;
 
@@ -294,10 +298,19 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * next build asks again.
    */
   let serverHostId: string | null = null;
+  let hostIdRetryAt = 0;
   const resolveHostId = async (): Promise<string | null> => {
     if (serverHostId !== null) return serverHostId;
-    serverHostId = (await bb.sdk.system.config()).primaryHostId ?? null;
-    return serverHostId;
+    const now = Date.now();
+    if (now < hostIdRetryAt) return null;
+    try {
+      serverHostId = (await bb.sdk.system.config()).primaryHostId ?? null;
+      if (serverHostId === null) hostIdRetryAt = now + HOST_ID_RETRY_MS;
+      return serverHostId;
+    } catch (error) {
+      hostIdRetryAt = now + HOST_ID_RETRY_MS;
+      throw error;
+    }
   };
 
   /**
@@ -346,6 +359,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       log,
       dataDir,
       notBefore: () => Date.now() - current.retentionDays * 86_400_000,
+      now: Date.now,
     },
     current,
   );
@@ -358,10 +372,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const dto = new DtoMapper(store, engine, collector, machineName, activitiesOn);
 
   const runRescan = (): void => {
+    if (disposed) return;
     detach(
       async () => {
+        if (disposed) return;
         if (await collector.fullScan(Date.now(), detachRuns.signal)) {
-          publishSoon();
+          if (!disposed) publishSoon();
         }
       },
       (error) => log.warn(`scan failed: ${String(error)}`),
@@ -435,8 +451,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   // the whole machine.
 
   bb.events.on("thread.active", ({ thread }) => {
+    if (disposed) return;
     scopeSync.markActive(thread.id);
-    detach(() => scopeSync.refresh(thread.id, true));
+    detach(async () => {
+      if (!disposed) await scopeSync.refresh(thread.id, true);
+    });
   });
   bb.events.on("thread.idle", ({ thread }) => scopeSync.deactivate(thread.id));
   bb.events.on("thread.failed", ({ thread }) => scopeSync.deactivate(thread.id));
@@ -735,6 +754,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       publishSoon();
 
       let sinceSweep = 0;
+      let lastDiscoverAt = Date.now();
       // The moment a run leaves `running`, sweep soon after: the log store and
       // shim bundle land within a couple of seconds of process exit.
       let pendingVerdicts = false;
@@ -743,8 +763,13 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       let backedOff = false;
       while (!signal.aborted) {
         const tickStartedAt = Date.now();
+        let probeElapsed = 0;
         try {
           const changed = await collector.probeTick(Date.now(), signal);
+          // Measure duty-cycle backoff strictly on `probeTick`, never on the
+          // sweep/bundle-parse step below, so a slow `xcresulttool` parse does
+          // not push the process probe to a 60s sleep.
+          probeElapsed = Date.now() - tickStartedAt;
           // A sweep can run for a minute; without these re-checks a reload
           // mid-sweep lets the publish below fire on a disposed handle.
           if (signal.aborted) break;
@@ -757,7 +782,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             : sinceSweep >= 30_000;
           if (due) {
             sinceSweep = 0;
-            const swept = await collector.fullScan(Date.now(), signal);
+            const now = Date.now();
+            const needsDiscover = now - lastDiscoverAt >= DISCOVER_EVERY_MS;
+            const swept = needsDiscover
+              ? await collector.fullScan(now, signal)
+              : await collector.sweepOnly(now, signal);
+            if (needsDiscover) lastDiscoverAt = now;
             if (signal.aborted) break;
             if (swept) publishSoon();
             pendingVerdicts = engine.hasOpenRuns();
@@ -776,11 +806,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           }
           failures = 0;
         } catch (error: unknown) {
+          probeElapsed = Date.now() - tickStartedAt;
           failures = Math.min(failures + 1, 5);
           log.warn(`probe tick failed: ${String(error)}`);
         }
         /**
-         * Sleep proportionally to what the tick just cost.
+         * Sleep proportionally to what the probe tick just cost.
          *
          * The old rule backed off only on thrown errors, so a tick that
          * SUCCEEDED slowly reset the counter and slept the flat 2s interval.
@@ -796,19 +827,18 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
          * self-limiting — the busier the machine, the quieter the plugin gets,
          * with no threshold to tune and no health check to get wrong.
          */
-        const elapsed = Date.now() - tickStartedAt;
         const cooldown =
           failures > 0
             ? Math.min(current.scanIntervalMs * 2 ** failures, PROBE_MAX_SLEEP_MS)
             : Math.min(
-                Math.max(current.scanIntervalMs, elapsed * PROBE_DUTY_FACTOR),
+                Math.max(current.scanIntervalMs, probeElapsed * PROBE_DUTY_FACTOR),
                 PROBE_MAX_SLEEP_MS,
               );
         if (cooldown > current.scanIntervalMs && failures === 0) {
           if (!backedOff) {
             backedOff = true;
             log.info(
-              `probe tick took ${elapsed}ms; backing off to ${cooldown}ms while the host is loaded`,
+              `probe tick took ${probeElapsed}ms; backing off to ${cooldown}ms while the host is loaded`,
             );
           }
         } else if (backedOff && failures === 0) {
@@ -925,6 +955,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   };
 
   bb.background.schedule("prune", "23 4 * * *", () => {
+    if (disposed) return;
     // Detached like discover: pruning a large backlog plus a WAL checkpoint
     // is real work, and schedule callbacks are measured as handlers.
     detach(runPrune, (error) => log.warn(`scheduled prune failed: ${String(error)}`));

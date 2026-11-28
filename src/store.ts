@@ -220,12 +220,22 @@ export const MIGRATIONS: readonly string[] = [
    SELECT '', path, project_id, discovered_via, first_seen_at, last_seen_at FROM root`,
   `DROP TABLE root`,
   `ALTER TABLE root_v4 RENAME TO root`,
+
+  // ---- v5: query indexes for hot sweep, prune, and trend paths -------------
+  `CREATE INDEX IF NOT EXISTS test_case_run_status_idx ON test_case (run_id, status)`,
+  `CREATE INDEX IF NOT EXISTS seen_artifact_seen_at_idx ON seen_artifact (seen_at)`,
+  `CREATE INDEX IF NOT EXISTS run_project_started_idx ON run (project_id, started_at DESC)`,
 ];
 
 /** Where the tracker's v3 statements start; asserted by the merge test. */
 export const V3_MIGRATIONS_START = 39;
 /** Where the tracker's v4 statements start; asserted by the merge test. */
 export const V4_MIGRATIONS_START = 42;
+/** Where the tracker's v5 statements start; asserted by the merge test. */
+export const V5_MIGRATIONS_START = 46;
+
+/** Upper bound on how far back a candidate run can start relative to an artifact. */
+const MAX_CANDIDATE_WINDOW_MS = 12 * 3_600_000;
 
 /**
  * Run ids of builds the `bb.host` worker ran for this plugin on another Mac
@@ -465,9 +475,8 @@ export class Store {
         `SELECT bundle_path AS path, MAX(started_at) AS at FROM run
           WHERE bundle_path IS NOT NULL
             AND host_id IS NULL
-            AND (detailed = 0
-                 OR NOT EXISTS (SELECT 1 FROM seen_artifact s
-                                 WHERE s.key = 'bundle-scanned:' || run.bundle_path))
+            AND NOT EXISTS (SELECT 1 FROM seen_artifact s
+                             WHERE s.key = 'bundle-scanned:' || run.bundle_path)
           GROUP BY bundle_path
           ORDER BY at DESC LIMIT ?`,
       ).all(limit) as Array<{ path: string }>;
@@ -478,9 +487,8 @@ export class Store {
         WHERE bundle_path IS NOT NULL
           AND host_id = ?
           AND id NOT LIKE 'w:%'
-          AND (detailed = 0
-               OR NOT EXISTS (SELECT 1 FROM seen_artifact s
-                               WHERE s.key = 'bundle-scanned@' || run.host_id || ':' || run.bundle_path))
+          AND NOT EXISTS (SELECT 1 FROM seen_artifact s
+                           WHERE s.key = 'bundle-scanned@' || run.host_id || ':' || run.bundle_path)
         GROUP BY bundle_path
         ORDER BY at DESC LIMIT ?`,
     ).all(hostId, limit) as Array<{ path: string }>;
@@ -535,6 +543,30 @@ export class Store {
         ORDER BY started_at DESC`,
     ).all() as RunRowRaw[];
     return rows.map(toRun);
+  }
+
+  /** Cheap `LIMIT 1` check used by the idle remote-reconcile loop. */
+  hasRemoteWork(): boolean {
+    const awaiting = this.sql(
+      `SELECT 1 FROM run WHERE host_id IS NOT NULL AND id LIKE 'w:%'
+          AND (status IN ('running','finishing')
+               OR (status = 'ended' AND status_rank = 0))
+          AND NOT EXISTS (SELECT 1 FROM seen_artifact s
+                           WHERE s.key = 'remote-settled:' || run.id)
+        LIMIT 1`,
+    ).get();
+    if (awaiting) return true;
+    return Boolean(
+      this.sql(
+        `SELECT 1 FROM run
+          WHERE host_id IS NOT NULL AND id LIKE 'w:%' AND bundle_path IS NOT NULL
+            AND status NOT IN ('running','finishing')
+            AND detailed = 0
+            AND NOT EXISTS (SELECT 1 FROM seen_artifact s
+                             WHERE s.key = 'bundle-scanned:' || run.bundle_path)
+          LIMIT 1`,
+      ).get(),
+    );
   }
 
   /** Record that a remote run's Mac gave a definitive answer about it. */
@@ -847,15 +879,16 @@ export class Store {
    * build that overlapped in time on another Mac cannot be what it describes.
    */
   findVerdictCandidates(aroundMs: number, slackMs: number, hostId: string | null = null): Run[] {
+    const minStartedAt = aroundMs - MAX_CANDIDATE_WINDOW_MS - slackMs;
     const rows = this.sql(
       `SELECT * FROM run
         WHERE status_rank < 2
           AND kind NOT IN ('index','package')
           AND host_id IS ?
-          AND started_at <= ?
+          AND started_at BETWEEN ? AND ?
           AND COALESCE(ended_at, started_at + ?) >= ?
         ORDER BY started_at DESC LIMIT 20`,
-    ).all(hostId, aroundMs + slackMs, slackMs, aroundMs - slackMs) as RunRowRaw[];
+    ).all(hostId, minStartedAt, aroundMs + slackMs, slackMs, aroundMs - slackMs) as RunRowRaw[];
     return rows.map(toRun);
   }
 
@@ -865,32 +898,36 @@ export class Store {
    * its bundle made it ineligible as a verdict candidate.
    */
   findHostBuildsAround(aroundMs: number, slackMs: number, hostId: string): Run[] {
+    const minStartedAt = aroundMs - MAX_CANDIDATE_WINDOW_MS - slackMs;
     const rows = this.sql(
       `SELECT * FROM run
         WHERE host_id = ? AND id LIKE 'w:%'
-          AND started_at <= ?
+          AND started_at BETWEEN ? AND ?
           AND COALESCE(ended_at, started_at + ?) >= ?
         ORDER BY started_at DESC LIMIT 20`,
-    ).all(hostId, aroundMs + slackMs, slackMs, aroundMs - slackMs) as RunRowRaw[];
+    ).all(hostId, minStartedAt, aroundMs + slackMs, slackMs, aroundMs - slackMs) as RunRowRaw[];
     return rows.map(toRun);
   }
 
   replaceFindings(runId: string, findings: Finding[]): void {
-    this.sql(`DELETE FROM finding WHERE run_id = ?`).run(runId);
-    const insert = this.sql(
-      `INSERT INTO finding (run_id, severity, message, file_path, line, target)
-       VALUES (?,?,?,?,?,?)`,
-    );
-    for (const finding of findings) {
-      insert.run(
-        runId,
-        finding.severity,
-        finding.message,
-        finding.filePath,
-        finding.line,
-        finding.target,
+    const run = this.db.transaction(() => {
+      this.sql(`DELETE FROM finding WHERE run_id = ?`).run(runId);
+      const insert = this.sql(
+        `INSERT INTO finding (run_id, severity, message, file_path, line, target)
+         VALUES (?,?,?,?,?,?)`,
       );
-    }
+      for (const finding of findings) {
+        insert.run(
+          runId,
+          finding.severity,
+          finding.message,
+          finding.filePath,
+          finding.line,
+          finding.target,
+        );
+      }
+    });
+    run();
   }
 
   listFindings(runId: string): Finding[] {
@@ -922,22 +959,25 @@ export class Store {
   }
 
   replaceTests(runId: string, tests: TestCase[]): void {
-    this.sql(`DELETE FROM test_case WHERE run_id = ?`).run(runId);
-    const insert = this.sql(
-      `INSERT INTO test_case (run_id, suite, name, status, duration_ms, failure_message, target)
-       VALUES (?,?,?,?,?,?,?)`,
-    );
-    for (const test of tests) {
-      insert.run(
-        runId,
-        test.suite,
-        test.name,
-        test.status,
-        test.durationMs,
-        test.failureMessage,
-        test.target,
+    const run = this.db.transaction(() => {
+      this.sql(`DELETE FROM test_case WHERE run_id = ?`).run(runId);
+      const insert = this.sql(
+        `INSERT INTO test_case (run_id, suite, name, status, duration_ms, failure_message, target)
+         VALUES (?,?,?,?,?,?,?)`,
       );
-    }
+      for (const test of tests) {
+        insert.run(
+          runId,
+          test.suite,
+          test.name,
+          test.status,
+          test.durationMs,
+          test.failureMessage,
+          test.target,
+        );
+      }
+    });
+    run();
   }
 
   listTests(runId: string): TestCase[] {
@@ -1069,17 +1109,20 @@ export class Store {
   }
 
   prune(cutoff: number): number {
-    this.sql(
-      `DELETE FROM finding WHERE run_id IN (SELECT id FROM run WHERE started_at < ?)`,
-    ).run(cutoff);
-    this.sql(
-      `DELETE FROM test_case WHERE run_id IN (SELECT id FROM run WHERE started_at < ?)`,
-    ).run(cutoff);
-    this.sql(`DELETE FROM seen_artifact WHERE seen_at < ?`).run(cutoff);
-    const result = this.sql(`DELETE FROM run WHERE started_at < ?`).run(
-      cutoff,
-    ) as { changes?: number };
-    return result?.changes ?? 0;
+    const run = this.db.transaction(() => {
+      this.sql(
+        `DELETE FROM finding WHERE run_id IN (SELECT id FROM run WHERE started_at < ?)`,
+      ).run(cutoff);
+      this.sql(
+        `DELETE FROM test_case WHERE run_id IN (SELECT id FROM run WHERE started_at < ?)`,
+      ).run(cutoff);
+      this.sql(`DELETE FROM seen_artifact WHERE seen_at < ?`).run(cutoff);
+      const result = this.sql(`DELETE FROM run WHERE started_at < ?`).run(
+        cutoff,
+      ) as { changes?: number };
+      return result?.changes ?? 0;
+    });
+    return run() as number;
   }
 
   /**
@@ -1119,6 +1162,11 @@ export class Store {
    */
   checkpoint(): void {
     this.sql(`PRAGMA wal_checkpoint(TRUNCATE)`).get();
+    try {
+      this.sql(`PRAGMA optimize`).run();
+    } catch {
+      // Best-effort planner statistics refresh.
+    }
   }
 
   /**

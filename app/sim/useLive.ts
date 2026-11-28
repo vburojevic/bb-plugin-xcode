@@ -12,7 +12,7 @@
  * blanking. A panel that flashes "No simulator is running" during a reconnect
  * has told the user something false.
  */
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useBbContext, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../src/sim/wire";
 import type { LiveStreamSample } from "../../src/sim/contract.js";
@@ -145,6 +145,32 @@ function touchChannel(): TouchChannel {
  */
 let stepChain: Promise<unknown> = Promise.resolve();
 const visibleReattach = new VisibleReattachGate();
+const visibleLivePanels = new Set<symbol>();
+
+/**
+ * Re-attach a parked capture host only when at least one `LivePanel` is
+ * mounted and visible. Tracking mounted panels in a set prevents a hidden
+ * `ThreadSimulator` tab from clearing the deduplication gate for a visible
+ * `SimulatorsPanel` (and vice versa), while stopping Stills/Doctor tabs from
+ * waking the capture host every 15 seconds.
+ */
+export function syncLivePanelVisibility(
+  panelToken: symbol,
+  state: LiveState | null,
+  visible: boolean,
+  onReattach: (udid: string) => Promise<unknown>,
+): void {
+  if (visible) visibleLivePanels.add(panelToken);
+  else visibleLivePanels.delete(panelToken);
+  visibleReattach.update(state, visibleLivePanels.size > 0, onReattach);
+}
+
+export function clearLivePanelVisibility(panelToken: symbol, state: LiveState | null): void {
+  visibleLivePanels.delete(panelToken);
+  if (visibleLivePanels.size === 0) {
+    visibleReattach.update(state, false, () => Promise.resolve());
+  }
+}
 
 /**
  * Telemetry is diagnostic and lossy. The stream must never wait for its own
@@ -230,6 +256,7 @@ export function resetLiveStore(): void {
   touches = null;
   stepChain = Promise.resolve();
   visibleReattach.reset();
+  visibleLivePanels.clear();
   listeners.clear();
 }
 
@@ -268,8 +295,11 @@ export function useLive(): LiveApi {
   // back to connected after the first. A laptop closed for an hour must not
   // wake showing a device that shut down while it slept.
   const connection = useRealtimeConnectionState();
+  const prevConnection = useRef(connection);
   useEffect(() => {
-    if (connection === "connected") refresh();
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected") refresh();
   }, [connection]);
 
   const start = useCallback(
@@ -280,11 +310,6 @@ export function useLive(): LiveApi {
     },
     [client],
   );
-
-  const visible = useDocumentVisible();
-  useEffect(() => {
-    visibleReattach.update(value.state, visible, start);
-  }, [value.state, visible, start]);
 
   const stop = useCallback(async () => {
     const next = await client.call("liveStop", {});
@@ -381,18 +406,4 @@ export function useLive(): LiveApi {
     () => ({ ...value, refresh, start, stop, shutdown, erase, input, stream, capture, reportStall, reportAlive }),
     [value, start, stop, shutdown, erase, input, stream, capture, reportStall, reportAlive],
   );
-}
-
-/** Visibility is the presence boundary: a hidden panel must neither stream nor reattach. */
-function useDocumentVisible(): boolean {
-  const [visible, setVisible] = useState(
-    () => typeof document === "undefined" || document.visibilityState === "visible",
-  );
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onChange = (): void => setVisible(document.visibilityState === "visible");
-    document.addEventListener("visibilitychange", onChange);
-    return () => document.removeEventListener("visibilitychange", onChange);
-  }, []);
-  return visible;
 }

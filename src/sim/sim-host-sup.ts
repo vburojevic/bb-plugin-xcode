@@ -23,6 +23,22 @@ export const SIM_HOST_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 /** The sentence the panel shows when it does not. */
 export const NO_HANDSHAKE = "The capture host did not start.";
 
+const BITRATE_PATTERN = /^\d+(?:\.\d+)?$/;
+
+/**
+ * Validate an optional `SERVE_SIM_MAX_BITRATE` (Mbps) override before passing
+ * it to the isolated capture child. Rejects garbage, zero, negative, or
+ * implausible values so the curated child environment stays narrow.
+ */
+export function parseServeSimMaxBitrate(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!BITRATE_PATTERN.test(trimmed)) return undefined;
+  const numeric = Number(trimmed);
+  if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 1000) return undefined;
+  return trimmed;
+}
+
 export interface Handshake {
   ok: boolean;
   port?: number;
@@ -171,6 +187,7 @@ export function startSimHost(deps: SpawnDeps, events: SimHostEvents): Promise<Si
   };
 
   let child: ChildProcess;
+  const maxBitrate = parseServeSimMaxBitrate(deps.env.SERVE_SIM_MAX_BITRATE);
   try {
     child = spawnFn(deps.execPath, [deps.simHostPath], {
       env: {
@@ -183,6 +200,7 @@ export function startSimHost(deps: SpawnDeps, events: SimHostEvents): Promise<Si
         // 0 asks the child to bind an ephemeral port and tell us which. We own
         // the port; there is nothing to discover from serve-sim's state files.
         XCSIM_PORT: "0",
+        ...(maxBitrate === undefined ? {} : { SERVE_SIM_MAX_BITRATE: maxBitrate }),
       },
       // stdin carries the per-boot credentials as its first JSON line (never
       // in env, where same-user `ps eww` can read them), then stays open as a

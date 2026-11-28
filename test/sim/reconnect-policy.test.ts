@@ -4,6 +4,12 @@ import {
   RetryBudget,
   VisibleReattachGate,
 } from "../../app/sim/reconnect-policy.js";
+import {
+  clearLivePanelVisibility,
+  resetLiveStore,
+  syncLivePanelVisibility,
+  type LiveState,
+} from "../../app/sim/useLive.js";
 
 describe("the full-ladder retry budget", () => {
   beforeEach(() => vi.useFakeTimers());
@@ -119,5 +125,47 @@ describe("a visible parked selection", () => {
     gate.update(parked, true, reattach);
     await Promise.resolve();
     expect(reattach).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps deduplication intact across multiple mounted panels with different visibility and retries on rejection", async () => {
+    resetLiveStore();
+    const parked: LiveState = {
+      kind: "waiting-frame",
+      device: { udid: "11111111-2222-3333-4444-555555555555", name: "iPhone 17 Pro", osVersion: "26.5" },
+      screen: null,
+      foregroundBundleId: null,
+      reason: null,
+      crashes: 0,
+      slowBoot: false,
+      streamUrl: "/stream?g=4",
+      directStreamUrl: null,
+      generation: 4,
+      showDeviceChrome: false,
+    };
+    const navPanel = Symbol("nav");
+    const hiddenThreadPanel = Symbol("thread");
+    const reattach = vi.fn(() => Promise.resolve());
+
+    syncLivePanelVisibility(navPanel, parked, true, reattach);
+    syncLivePanelVisibility(hiddenThreadPanel, parked, false, reattach);
+    syncLivePanelVisibility(navPanel, parked, true, reattach);
+    await Promise.resolve();
+    expect(reattach).toHaveBeenCalledTimes(1);
+
+    // Unmounting both clears visibility; a rejecting reattach clears claimed so retry works.
+    clearLivePanelVisibility(navPanel, parked);
+    clearLivePanelVisibility(hiddenThreadPanel, parked);
+    let fail = true;
+    const flaky = vi.fn(() => (fail ? Promise.reject(new Error("transient")) : Promise.resolve()));
+    syncLivePanelVisibility(navPanel, parked, true, flaky);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flaky).toHaveBeenCalledTimes(1);
+
+    fail = false;
+    syncLivePanelVisibility(navPanel, parked, true, flaky);
+    await Promise.resolve();
+    expect(flaky).toHaveBeenCalledTimes(2);
+    resetLiveStore();
   });
 });

@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import {
   NO_HANDSHAKE,
   parseHandshake,
+  parseServeSimMaxBitrate,
   resolveSimHostPath,
   SIM_HOST_SYSTEM_PATH,
   startSimHost,
@@ -263,5 +264,16 @@ describe("spawning the capture host", () => {
     child.stdout.push('{"ok":true,"port":1,"addon":true}\n');
     await started;
     expect(() => child.emit("exit", 1, null)).not.toThrow();
+  });
+
+  it("validates SERVE_SIM_MAX_BITRATE using serve-sim's exact numeric format", () => {
+    expect(parseServeSimMaxBitrate("8")).toBe("8");
+    expect(parseServeSimMaxBitrate("2.5")).toBe("2.5");
+    expect(parseServeSimMaxBitrate(" 12.25 ")).toBe("12.25");
+    expect(parseServeSimMaxBitrate(".5")).toBeUndefined();
+    expect(parseServeSimMaxBitrate("0")).toBeUndefined();
+    expect(parseServeSimMaxBitrate("-4")).toBeUndefined();
+    expect(parseServeSimMaxBitrate("1001")).toBeUndefined();
+    expect(parseServeSimMaxBitrate("fast")).toBeUndefined();
   });
 });

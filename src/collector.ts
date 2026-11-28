@@ -57,6 +57,8 @@ export interface CollectorDeps {
   scanPaths?(): readonly string[];
   /** Oldest manifest entry worth folding (matches retention cutoff). */
   notBefore?: () => number | null;
+  /** Optional clock for fresh post-I/O timestamps during multi-second bundle sweeps. */
+  now?: () => number;
 }
 
 /**
@@ -133,6 +135,10 @@ export class Collector {
   private readonly bundleAttempts = new Map<string, number>();
   /** Bundles whose poisoned seen-marker was already cleared this load. */
   private readonly reparsedBundles = new Set<string>();
+  /** Bundles currently being parsed by an active sweep, preventing duplicate parses. */
+  private readonly inFlightBundles = new Set<string>();
+  /** Single-flight fullScan promise so overlapping rescan and cron runs share one pass. */
+  private scanInFlight: Promise<boolean> | null = null;
   /** Last upsertRoot per root — throttles per-tick WAL churn. */
   private readonly rootUpsertAt = new Map<string, number>();
   /** Consecutive listProjects failures; arms the breaker below. */
@@ -549,60 +555,82 @@ export class Collector {
       // nothing to rescue either, so a later sweep looks again.
       if (!finalized) continue;
       if (parserUnavailable) continue;
+      if (this.inFlightBundles.has(bundle)) continue;
 
-      const parsed = await this.io.parseBundle(bundle);
-      if (parsed.status === "unavailable") {
-        parserUnavailable = true;
-        continue;
-      }
-      if (parsed.status === "refused") {
-        this.deps.log.debug(`not reading ${bundle}: ${parsed.reason}`);
-        store.markSeen(scannedKey, now);
-        continue;
-      }
-      // A bundle still being written parses as nothing — leave it unseen so a
-      // later sweep retries. Bounded: a CORRUPT bundle also parses as
-      // nothing, and unbounded retries meant two 60s-class xcresulttool
-      // spawns every 4s forever — chronic event-loop starvation.
-      if (parsed.status === "empty") {
-        const attempts = (this.bundleAttempts.get(bundle) ?? 0) + 1;
-        this.bundleAttempts.set(bundle, attempts);
-        if (attempts >= 5) {
-          store.markSeen(scannedKey, now);
-          this.bundleAttempts.delete(bundle);
+      this.inFlightBundles.add(bundle);
+      try {
+        const parsed = await this.io.parseBundle(bundle);
+        if (parsed.status === "unavailable") {
+          parserUnavailable = true;
+          continue;
         }
-        continue;
-      }
-      this.bundleAttempts.delete(bundle);
+        if (parsed.status === "refused") {
+          this.deps.log.debug(`not reading ${bundle}: ${parsed.reason}`);
+          store.markSeen(scannedKey, now);
+          continue;
+        }
+        // A bundle still being written parses as nothing — leave it unseen so a
+        // later sweep retries. Bounded: a CORRUPT bundle also parses as
+        // nothing, and unbounded retries meant two 60s-class xcresulttool
+        // spawns every 4s forever — chronic event-loop starvation.
+        if (parsed.status === "empty") {
+          const attempts = (this.bundleAttempts.get(bundle) ?? 0) + 1;
+          this.bundleAttempts.set(bundle, attempts);
+          if (attempts >= 5) {
+            store.markSeen(scannedKey, now);
+            this.bundleAttempts.delete(bundle);
+          }
+          continue;
+        }
+        this.bundleAttempts.delete(bundle);
 
-      const folded = this.deps.engine.foldBundle(
-        bundle,
-        parsed.build,
-        parsed.summary ? { ...parsed.summary, tests: [] } : null,
-        parsed.tests,
-        now,
-        host,
-        ownerOf(bundle),
-      );
-      if (folded) changed = true;
-      // Matched to a run that is still running: its verdict waits for the
-      // run to end, and so does marking the bundle read (see `foldBundle`).
-      if (store.getRunByBundlePath(bundle, host)?.status === "running") continue;
-      store.markSeen(scannedKey, now);
+        const foldNow = this.deps.now ? Math.max(now, this.deps.now()) : now;
+        const folded = this.deps.engine.foldBundle(
+          bundle,
+          parsed.build,
+          parsed.summary ? { ...parsed.summary, tests: [] } : null,
+          parsed.tests,
+          foldNow,
+          host,
+          ownerOf(bundle),
+        );
+        if (folded) changed = true;
+        // Matched to a run that is still running: its verdict waits for the
+        // run to end, and so does marking the bundle read (see `foldBundle`).
+        if (store.getRunByBundlePath(bundle, host)?.status === "running") continue;
+        store.markSeen(scannedKey, now);
+      } finally {
+        this.inFlightBundles.delete(bundle);
+      }
     }
     return changed;
   }
 
-  /** Full pass: projects, roots, manifests, bundles, timeouts. */
-  async fullScan(now = Date.now(), signal?: AbortSignal): Promise<boolean> {
-    await this.refreshProjects(now, signal);
-    if (signal?.aborted) return false;
-    await this.discoverRoots(now);
+  /** Fast verdict pass: manifests, bundles, and timeouts without re-listing projects or walking worktrees. */
+  async sweepOnly(now = Date.now(), signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return false;
     const swept = await this.sweepManifests(now, signal);
+    if (signal?.aborted) return swept;
     const bundles = await this.sweepBundles(now, signal);
     const expired = this.deps.engine.expireFinishing(now);
     this.lastScanAt = now;
     return swept || bundles || expired;
+  }
+
+  /** Full pass: projects, roots, manifests, bundles, timeouts. Single-flight. */
+  async fullScan(now = Date.now(), signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false;
+    if (this.scanInFlight !== null) return this.scanInFlight;
+    const run = (async (): Promise<boolean> => {
+      await this.refreshProjects(now, signal);
+      if (signal?.aborted) return false;
+      await this.discoverRoots(now);
+      if (signal?.aborted) return false;
+      return this.sweepOnly(now, signal);
+    })().finally(() => {
+      if (this.scanInFlight === run) this.scanInFlight = null;
+    });
+    this.scanInFlight = run;
+    return run;
   }
 }

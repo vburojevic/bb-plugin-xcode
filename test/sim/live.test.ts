@@ -265,6 +265,69 @@ describe("the crash count", () => {
 
     now += 61_000;
     expect(service.state().crashes).toBe(0);
+    await service.dispose();
+  });
+
+  it("backs off on host exit and trips the circuit breaker at three crashes", async () => {
+    const service = await streamingService();
+    vi.useFakeTimers();
+
+    // Crash 1 -> 500ms backoff
+    mocks.state.exitHandler!({ code: 1, signal: null, expected: false });
+    expect(service.state().kind).toBe("host-restarted");
+    await vi.advanceTimersByTimeAsync(499);
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(2);
+
+    // Crash 2 -> 2000ms backoff
+    mocks.state.exitHandler!({ code: 1, signal: null, expected: false });
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(3);
+
+    // Crash 3 -> circuit breaker stops auto-reconnect
+    mocks.state.exitHandler!({ code: 1, signal: null, expected: false });
+    expect(service.state().crashes).toBe(3);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(3);
+
+    await service.dispose();
+  });
+
+  it("still auto-reconnects a proxied viewer whose stream closed on host exit", async () => {
+    const service = await streamingService();
+    vi.useFakeTimers();
+
+    // Simulate a proxied stream closing right when the child dies: viewers drops
+    // to 0 and the 15s viewer-idle grace timer starts before the 500ms backoff fires.
+    mocks.state.exitHandler!({ code: 1, signal: null, expected: false });
+    service.noteViewerClosed();
+    expect(service.state().kind).toBe("host-restarted");
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(2);
+
+    await service.dispose();
+  });
+
+  it("ignores duplicate start calls for the same device while already booting", async () => {
+    let releaseBoot!: () => void;
+    mocks.state.startDevice.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releaseBoot = resolve; }),
+    );
+    const service = new LiveService(makeDeps(new Set([DEVICE.udid])));
+    service.noteViewerOpened();
+    const first = await service.start(DEVICE.udid);
+    expect(first.kind).toBe("booting");
+    const second = await service.start(DEVICE.udid);
+    expect(second.kind).toBe("booting");
+    await vi.waitFor(() => expect(mocks.state.startDevice).toHaveBeenCalledTimes(1));
+    releaseBoot();
+    await vi.waitFor(() => expect(service.state().kind).toBe("streaming"));
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(1);
+    await service.dispose();
   });
 });
 

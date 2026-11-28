@@ -119,11 +119,21 @@ export class StreamTelemetry {
   private bestArrivalOffset: number | null = null;
   private codedWidth: number | null = null;
   private codedHeight: number | null = null;
+  private logicalWidth: number | null;
+  private logicalHeight: number | null;
   private lastPaintAt: number | null = null;
   private excessLatencyMs: number | null = null;
   private state: LiveStreamSample["state"] = "configuring";
 
-  constructor(private readonly config: StreamTelemetryConfig) {}
+  constructor(private readonly config: StreamTelemetryConfig) {
+    this.logicalWidth = config.logicalWidth;
+    this.logicalHeight = config.logicalHeight;
+  }
+
+  setLogicalSize(width: number | null, height: number | null): void {
+    this.logicalWidth = width;
+    this.logicalHeight = height;
+  }
 
   configure(sampledAt = Date.now()): TelemetryUpdate {
     return { sample: this.snapshot(sampledAt), reason: "config" };
@@ -266,8 +276,8 @@ export class StreamTelemetry {
       qualityProfile: this.config.qualityProfile,
       codedWidth: this.codedWidth,
       codedHeight: this.codedHeight,
-      logicalWidth: this.config.logicalWidth,
-      logicalHeight: this.config.logicalHeight,
+      logicalWidth: this.logicalWidth,
+      logicalHeight: this.logicalHeight,
       sourceFps: rounded(rate(this.sourcePts)),
       paintFps: rounded(rate(this.paintTimes)),
       bytesPerSecond: rounded(bytesPerSecond),

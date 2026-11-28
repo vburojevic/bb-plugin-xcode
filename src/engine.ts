@@ -1018,6 +1018,14 @@ export class Engine {
       // a failure (compile failed ⇒ the whole run failed) or when the run
       // really is a plain build.
       const isCompilePhaseOfTest = target.kind === "test" && domainKind === "build";
+      const prevErrorCount = target.errorCount;
+      const prevWarningCount = target.warningCount;
+      const prevAnalyzerCount = target.analyzerCount;
+      const prevScheme = target.scheme;
+      const prevRoot = target.root;
+      const prevContainer = target.container;
+      const prevThreadId = target.threadId;
+
       target.errorCount = Math.max(target.errorCount, entry.errorCount);
       target.warningCount = Math.max(target.warningCount, entry.warningCount);
       target.analyzerCount = Math.max(target.analyzerCount, entry.analyzerCount);
@@ -1065,6 +1073,7 @@ export class Engine {
       const tooEarly = stillAlive && verdict === null;
       if (!tooEarly) this.store.markSeen(key, now);
 
+      let verdictApplied = false;
       if (
         verdict &&
         VERDICT_STATUSES.has(verdict) &&
@@ -1078,9 +1087,22 @@ export class Engine {
         target.statusRank = RANK.logged;
         this.dropLive(target.id);
         this.hooks.log(`verdict from manifest: ${verdict} (${target.id})`);
+        verdictApplied = true;
       }
+
+      const mutated =
+        verdictApplied ||
+        target.errorCount !== prevErrorCount ||
+        target.warningCount !== prevWarningCount ||
+        target.analyzerCount !== prevAnalyzerCount ||
+        target.scheme !== prevScheme ||
+        target.root !== prevRoot ||
+        target.container !== prevContainer ||
+        target.threadId !== prevThreadId;
+
+      if (tooEarly && !mutated) return false;
       this.store.updateRun(target);
-      return true;
+      return mutated || !tooEarly;
     }
 
     // Standalone: nothing observed overlaps. Historical or IDE-origin.

@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { run } from "./exec.js";
 
 /** The serve-sim release every quirk in this plugin was verified against. */
-export const PINNED_SERVE_SIM = "0.1.46";
+export const PINNED_SERVE_SIM = "0.1.49";
 
 export type ProbeState = "ok" | "warn" | "blocked" | "unknown";
 
@@ -365,6 +365,16 @@ async function probeServeSimVersion(pluginDir: string): Promise<string | null> {
 export function resolveOdiff(pluginDir: string): string | null {
   try {
     const require = createRequire(join(pluginDir, "noop.cjs"));
+    // Prefer the prebuilt native binary directly so each diff skips the Node
+    // wrapper script (`odiff-bin/bin/odiff`). Fall back to the wrapper if the
+    // platform package was omitted.
+    try {
+      const helper = require("odiff-bin/binary") as { findBinary?: () => string };
+      const nativePath = typeof helper.findBinary === "function" ? helper.findBinary() : null;
+      if (typeof nativePath === "string" && nativePath !== "") return nativePath;
+    } catch {
+      // Fall through to the wrapper entry.
+    }
     return require.resolve("odiff-bin/bin/odiff");
   } catch {
     return null;

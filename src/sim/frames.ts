@@ -445,6 +445,23 @@ export function insertFrame(db: Db, frame: NewFrame): void {
   ).run(frame);
 }
 
+/** Insert a batch of frames in a single SQLite transaction. */
+export function insertFrames(db: Db, frames: readonly NewFrame[]): void {
+  if (frames.length === 0) return;
+  const statement = db.prepare(
+    `INSERT INTO frames (id, look_id, identity, source, display_name, group_name,
+       rel_path, thumb_rel_path, width, height, content_hash, bytes,
+       diff_threshold, sidecar_json, foreground_bundle_id, captured_at)
+     VALUES (@id, @lookId, @identity, @source, @displayName, @groupName,
+       @relPath, @thumbRelPath, @width, @height, @contentHash, @bytes,
+       @diffThreshold, @sidecarJson, @foregroundBundleId, @capturedAt)`,
+  );
+  const insertAll = db.transaction((rows: readonly NewFrame[]) => {
+    for (const row of rows) statement.run(row);
+  });
+  insertAll(frames);
+}
+
 export function listFrames(db: Db, lookId: string): Frame[] {
   const rows = db
     .prepare(`SELECT * FROM frames WHERE look_id = ? ORDER BY identity ASC`)
@@ -481,50 +498,91 @@ export function identityHistory(
   identity: string,
   limit: number,
 ): Array<{ frame: Frame; look: Look; verdict: VerdictStatus | null }> {
+  interface JoinedRow extends FrameRow {
+    l_id: string;
+    l_project_id: string;
+    l_scope_key: string;
+    l_kind: string;
+    l_status: string;
+    l_commit_sha: string | null;
+    l_branch: string | null;
+    l_device_key: string;
+    l_device_udid: string | null;
+    l_device_name: string | null;
+    l_os_version: string | null;
+    l_scale: number | null;
+    l_started_at: number;
+    l_ended_at: number | null;
+    l_frame_count: number;
+    l_expected_count: number | null;
+    l_manifest_ran: number;
+    l_bytes_total: number;
+    l_error: string | null;
+    l_meta_json: string;
+    v_status: string | null;
+  }
+
   const rows = db
     .prepare(
-      `SELECT f.*, l.id AS l_id, v.status AS v_status
+      `SELECT f.*,
+              l.id AS l_id,
+              l.project_id AS l_project_id,
+              l.scope_key AS l_scope_key,
+              l.kind AS l_kind,
+              l.status AS l_status,
+              l.commit_sha AS l_commit_sha,
+              l.branch AS l_branch,
+              l.device_key AS l_device_key,
+              l.device_udid AS l_device_udid,
+              l.device_name AS l_device_name,
+              l.os_version AS l_os_version,
+              l.scale AS l_scale,
+              l.started_at AS l_started_at,
+              l.ended_at AS l_ended_at,
+              l.frame_count AS l_frame_count,
+              l.expected_count AS l_expected_count,
+              l.manifest_ran AS l_manifest_ran,
+              l.bytes_total AS l_bytes_total,
+              l.error AS l_error,
+              l.meta_json AS l_meta_json,
+              v.status AS v_status
        FROM frames f
        JOIN looks l ON l.id = f.look_id
        LEFT JOIN verdicts v ON v.look_id = f.look_id AND v.identity = f.identity
        WHERE f.identity = ? AND l.scope_key = ?
        ORDER BY f.captured_at DESC LIMIT ?`,
     )
-    .all(identity, scopeKey, limit) as Array<FrameRow & { v_status: string | null }>;
+    .all(identity, scopeKey, limit) as JoinedRow[];
 
-  return rows.map((row) => {
-    const look = getLook(db, row.look_id);
-    return {
-      frame: toFrame(row),
-      // The join guarantees the look exists; the null-guard is for a row that
-      // lost its parent to a concurrent prune between the two statements.
-      look: look ?? {
-        id: row.look_id,
-        projectId: "",
-        scopeKey,
-        kind: "stills",
-        status: "ok",
-        commitSha: null,
-        branch: null,
-        deviceKey: "",
-        deviceUdid: null,
-        deviceName: null,
-        osVersion: null,
-        scale: null,
-        startedAt: row.captured_at,
-        endedAt: row.captured_at,
-        frameCount: 0,
-        expectedCount: null,
-        manifestRan: false,
-        bytesTotal: 0,
-        error: null,
-      },
-      verdict:
-        row.v_status !== null && VERDICT_STATUSES.has(row.v_status as VerdictStatus)
-          ? (row.v_status as VerdictStatus)
-          : null,
-    };
-  });
+  return rows.map((row) => ({
+    frame: toFrame(row),
+    look: toLook({
+      id: row.l_id,
+      project_id: row.l_project_id,
+      scope_key: row.l_scope_key,
+      kind: row.l_kind,
+      status: row.l_status,
+      commit_sha: row.l_commit_sha,
+      branch: row.l_branch,
+      device_key: row.l_device_key,
+      device_udid: row.l_device_udid,
+      device_name: row.l_device_name,
+      os_version: row.l_os_version,
+      scale: row.l_scale,
+      started_at: row.l_started_at,
+      ended_at: row.l_ended_at,
+      frame_count: row.l_frame_count,
+      expected_count: row.l_expected_count,
+      manifest_ran: row.l_manifest_ran,
+      bytes_total: row.l_bytes_total,
+      error: row.l_error,
+      meta_json: row.l_meta_json,
+    }),
+    verdict:
+      row.v_status !== null && VERDICT_STATUSES.has(row.v_status as VerdictStatus)
+        ? (row.v_status as VerdictStatus)
+        : null,
+  }));
 }
 
 /**
@@ -569,29 +627,55 @@ export function listVerdicts(db: Db, lookId: string): Verdict[] {
 }
 
 /**
- * How often one identity changed across its last N runs — the flaky fact.
- *
- * Returns the counts rather than a boolean, because the panel says "changed in
- * 3 of the last 5 runs" and that is shorter than defending the word "flaky".
+ * How often each identity changed across its last N runs — the flaky fact —
+ * computed in a single window query per chunk, eliminating N+1 loops.
  */
-export function changeFrequency(
+export function changeFrequenciesBatch(
   db: Db,
   scopeKey: string,
-  identity: string,
+  identities: readonly string[],
   window: number,
-): { changedRuns: number; totalRuns: number } {
-  const rows = db
-    .prepare(
-      `SELECT v.status FROM verdicts v
-       JOIN looks l ON l.id = v.look_id
-       WHERE v.identity = ? AND l.scope_key = ? AND l.kind = 'stills' AND l.status = 'ok'
-       ORDER BY l.started_at DESC LIMIT ?`,
-    )
-    .all(identity, scopeKey, window) as Array<{ status: string }>;
-  const changedRuns = rows.filter(
-    (row) => row.status === "changed" || row.status === "layout-changed",
-  ).length;
-  return { changedRuns, totalRuns: rows.length };
+): Map<string, { changedRuns: number; totalRuns: number }> {
+  const out = new Map<string, { changedRuns: number; totalRuns: number }>();
+  if (identities.length === 0 || window <= 0) return out;
+  const unique = [...new Set(identities)];
+  const CHUNK = 500;
+  for (let i = 0; i < unique.length; i += CHUNK) {
+    const slice = unique.slice(i, i + CHUNK);
+    const placeholders = slice.map(() => "?").join(", ");
+    const rows = db
+      .prepare(
+        `WITH ranked AS (
+           SELECT v.identity AS identity,
+                  v.status AS status,
+                  ROW_NUMBER() OVER (PARTITION BY v.identity ORDER BY l.started_at DESC, l.id DESC) AS rn
+           FROM verdicts v
+           JOIN looks l ON l.id = v.look_id
+           WHERE l.scope_key = ?
+             AND l.kind = 'stills'
+             AND l.status = 'ok'
+             AND v.identity IN (${placeholders})
+         )
+         SELECT identity,
+                SUM(CASE WHEN status IN ('changed', 'layout-changed') THEN 1 ELSE 0 END) AS changed_runs,
+                COUNT(*) AS total_runs
+         FROM ranked
+         WHERE rn <= ?
+         GROUP BY identity`,
+      )
+      .all(scopeKey, ...slice, window) as Array<{
+      identity: string;
+      changed_runs: number;
+      total_runs: number;
+    }>;
+    for (const row of rows) {
+      out.set(row.identity, {
+        changedRuns: row.changed_runs,
+        totalRuns: row.total_runs,
+      });
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

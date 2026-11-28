@@ -347,12 +347,9 @@ export class RemoteBuilds {
 
   // ----------------------------------------------------------- reconcile
 
-  /** Is there anything for `reconcile` to do? One cheap query each. */
+  /** Is there anything for `reconcile` to do? Cheap `LIMIT 1` checks. */
   hasWork(): boolean {
-    return (
-      this.deps.store.listRemoteRunsAwaitingHost().length > 0 ||
-      this.deps.store.listUnscannedRemoteBundles(1).length > 0
-    );
+    return this.deps.store.hasRemoteWork();
   }
 
   /**
@@ -650,6 +647,7 @@ export class RemoteBuilds {
   private publishProgress(run: Run, progress: BuildProgress): void {
     this.deps.publishLive({
       at: this.now(),
+      kind: "live-progress",
       live: {
         runId: run.id,
         section: progress.section,

@@ -24,6 +24,19 @@ export interface SimDevice {
   isAvailable: boolean;
   /** Epoch ms of simctl's `lastBootedAt`, or `null` for a device never booted. */
   lastBootedAt: number | null;
+  /** `com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro`, when simctl reported it. */
+  deviceTypeId?: string | null;
+}
+
+/** Dedicated simulator name used for Stills when no `stillsDevice` is configured. */
+export const STILLS_DEVICE_NAME = "bb Stills";
+
+/** Derive the display scale (@2x or @3x) from device family and model name. */
+export function scaleForDevice(device: Pick<SimDevice, "name" | "family" | "deviceTypeId">): number {
+  if (device.family === "ipad" || device.family === "tv") return 2;
+  const label = `${device.name} ${device.deviceTypeId ?? ""}`;
+  if (/iPhone[- ]?(?:SE|XR|11(?![- ]?Pro)|[678](?![- ]?Plus))/i.test(label)) return 2;
+  return 3;
 }
 
 export type Platform = "iOS" | "iPadOS" | "tvOS" | "watchOS" | "visionOS" | "unknown";
@@ -139,6 +152,7 @@ export function parseDeviceList(json: SimctlListDevices): SimDevice[] {
         family: familyOf(deviceType, row.name),
         isAvailable: row.isAvailable !== false && row.availabilityError === undefined,
         lastBootedAt: Number.isFinite(bootedStamp) ? bootedStamp : null,
+        ...(deviceType === null ? {} : { deviceTypeId: deviceType }),
       });
     }
   }
@@ -218,6 +232,44 @@ export function pickDefaultDevice(devices: readonly SimDevice[]): SimDevice | nu
     if (byName !== 0) return byName;
     return a.udid.localeCompare(b.udid);
   })[0]!;
+}
+
+/**
+ * Resolve the dedicated Stills simulator (`bb Stills`), creating one cloned from
+ * the default device's hardware type and runtime if none exists yet. Falls back
+ * cleanly to `pickDefaultDevice(devices)` if creation fails or lacks metadata.
+ */
+export async function resolveOrCreateStillsDevice(
+  driver: DeviceDriver,
+  devices: readonly SimDevice[],
+  signal?: AbortSignal,
+): Promise<SimDevice | null> {
+  const existing = devices
+    .filter(
+      (d) =>
+        d.isAvailable &&
+        DRIVABLE_PLATFORMS.includes(d.platform) &&
+        d.name.toLowerCase() === STILLS_DEVICE_NAME.toLowerCase(),
+    )
+    .sort((a, b) => compareVersions(b.osVersion, a.osVersion))[0];
+  if (existing !== undefined) return existing;
+
+  const base = pickDefaultDevice(devices);
+  if (base === null) return null;
+  if (!base.deviceTypeId) return base;
+
+  try {
+    const udid = await driver.create(STILLS_DEVICE_NAME, base.deviceTypeId, base.runtimeId, signal);
+    return {
+      ...base,
+      udid,
+      name: STILLS_DEVICE_NAME,
+      state: "Shutdown",
+      lastBootedAt: null,
+    };
+  } catch {
+    return base;
+  }
 }
 
 export function findDeviceByNameOrUdid(

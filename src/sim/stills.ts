@@ -25,11 +25,19 @@
  * deleted preview would read as unchanged forever.
  */
 import { constants, type Dirent } from "node:fs";
-import { lstat, mkdir, open, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { copyFile, lstat, mkdir, open, readdir, rm, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { readTextFileBounded } from "../bounded-file.js";
 import { deviceKey, describePreviewName, newFrameId, newLookId, previewIdentity, sidecarFor } from "./model.js";
-import { hashContent, insertFrame, insertLook, mergeLookMeta, updateLook, type LookMeta } from "./frames.js";
+import {
+  hashContent,
+  insertFrames,
+  insertLook,
+  mergeLookMeta,
+  updateLook,
+  type LookMeta,
+  type NewFrame,
+} from "./frames.js";
 import { dimensions, downscale, THUMB_LONG_EDGE } from "./image.js";
 import { FrameStore } from "./framestore.js";
 import { parseSidecar } from "./frames.js";
@@ -47,6 +55,7 @@ import {
   removeEnvironment,
   schemeOf,
   readXctestrun,
+  TEMP_XCTESTRUN_PREFIX,
   writeEnvironment,
 } from "./xctestrun.js";
 import { SNAPSHOT_PREVIEWS_VERSION, TEST_CLASS_NAME } from "./onboard.js";
@@ -240,13 +249,13 @@ async function runStillsInner(input: StillsRunInput): Promise<StillsRunResult> {
   if (!build.ok) return fail(build.detail);
 
   const xctestrunFiles = await findXctestrunFiles(input.target.derivedDataPath);
-  const xctestrunPath = xctestrunFiles[0];
-  if (xctestrunPath === undefined) {
+  const sourceXctestrunPath = xctestrunFiles[0];
+  if (sourceXctestrunPath === undefined) {
     return fail(
       `The build succeeded but produced no .xctestrun in ${input.target.derivedDataPath}. That usually means the scheme has no test action.`,
     );
   }
-  const plist = await readXctestrun(xctestrunPath).catch(() => ({}));
+  const plist = await readXctestrun(sourceXctestrunPath).catch(() => ({}));
   const schemeFromPlist = schemeOf(plist);
   if (schemeFromPlist !== null) meta.scheme = schemeFromPlist;
 
@@ -262,55 +271,69 @@ async function runStillsInner(input: StillsRunInput): Promise<StillsRunResult> {
   const only =
     input.testTargetName === null ? undefined : (name: string) => name === input.testTargetName;
 
-  // ── 2. manifest pass ────────────────────────────────────────────────────
-  const manifestPath = join(input.workDir, "manifest.txt");
+  // Edit a run-scoped copy inside Build/Products so a crash or abort never
+  // leaves SnapshotPreviews env vars mutated in Xcode's own `.xctestrun`.
+  const xctestrunPath = join(
+    dirname(sourceXctestrunPath),
+    `${TEMP_XCTESTRUN_PREFIX}${input.lookId}.xctestrun`,
+  );
+  await copyFile(sourceXctestrunPath, xctestrunPath, constants.COPYFILE_EXCL);
+
   let manifest: string[] = [];
   let manifestRan = false;
+  let exportDir = join(input.workDir, "export");
+  let render: BuildOutcome;
   try {
+    // ── 2. manifest pass ────────────────────────────────────────────────────
+    const manifestPath = join(input.workDir, "manifest.txt");
+    try {
+      await writeEnvironment(
+        xctestrunPath,
+        { [MANIFEST_ENV]: manifestPath, [PREVIEWS_ENV]: "1" },
+        only,
+      );
+      input.log("running the manifest pass");
+      const manifestRun = await runXcodebuild(
+        testWithoutBuildingArgv(xctestrunPath, input.target, input.onlyTesting, "manifest.xcresult"),
+        input.target,
+        { cwd: join(input.checkoutPath, dirOf(input.target)), signal: input.signal },
+      );
+      // `discoverPreviews()` writes the names and returns [] — zero tests. A
+      // non-zero exit here is a real failure, not "no previews".
+      if (!manifestRun.ok) return fail(manifestRun.detail);
+      manifest = parseManifest(
+        await readTextFileBounded(manifestPath, MAX_EXPORT_MANIFEST_BYTES, { noFollow: true }),
+      );
+      manifestRan = manifest.length > 0;
+    } catch (error) {
+      // A manifest we could not get means no denominator, which the panel already
+      // has a state for. The render still runs: rendering without a denominator
+      // is useful; refusing to render is not.
+      input.log(`manifest pass did not produce a list: ${describe(error)}`);
+    }
+
+    // ── 3. render pass, into a directory that has never been used ───────────
+    exportDir = join(input.workDir, "export");
+    await mkdir(exportDir, { recursive: true });
+    // The manifest variable has to be **removed**, not blanked. Upstream guards
+    // it for presence and then `preconditionFailure`s on an empty value, so an
+    // empty string crashes the runner before it bootstraps — and with the key
+    // still present it would take the manifest branch again and render nothing.
+    await removeEnvironment(xctestrunPath, [MANIFEST_ENV], only);
     await writeEnvironment(
       xctestrunPath,
-      { [MANIFEST_ENV]: manifestPath, [PREVIEWS_ENV]: "1" },
+      { [EXPORT_ENV]: exportDir, [PREVIEWS_ENV]: "1" },
       only,
     );
-    input.log("running the manifest pass");
-    const manifestRun = await runXcodebuild(
-      testWithoutBuildingArgv(xctestrunPath, input.target, input.onlyTesting, "manifest.xcresult"),
+    input.log("rendering previews");
+    render = await runXcodebuild(
+      testWithoutBuildingArgv(xctestrunPath, input.target, input.onlyTesting, "render.xcresult"),
       input.target,
       { cwd: join(input.checkoutPath, dirOf(input.target)), signal: input.signal },
     );
-    // `discoverPreviews()` writes the names and returns [] — zero tests. A
-    // non-zero exit here is a real failure, not "no previews".
-    if (!manifestRun.ok) return fail(manifestRun.detail);
-    manifest = parseManifest(
-      await readTextFileBounded(manifestPath, MAX_EXPORT_MANIFEST_BYTES, { noFollow: true }),
-    );
-    manifestRan = manifest.length > 0;
-  } catch (error) {
-    // A manifest we could not get means no denominator, which the panel already
-    // has a state for. The render still runs: rendering without a denominator
-    // is useful; refusing to render is not.
-    input.log(`manifest pass did not produce a list: ${describe(error)}`);
+  } finally {
+    await rm(xctestrunPath, { force: true }).catch(() => undefined);
   }
-
-  // ── 3. render pass, into a directory that has never been used ───────────
-  const exportDir = join(input.workDir, "export");
-  await mkdir(exportDir, { recursive: true });
-  // The manifest variable has to be **removed**, not blanked. Upstream guards
-  // it for presence and then `preconditionFailure`s on an empty value, so an
-  // empty string crashes the runner before it bootstraps — and with the key
-  // still present it would take the manifest branch again and render nothing.
-  await removeEnvironment(xctestrunPath, [MANIFEST_ENV], only);
-  await writeEnvironment(
-    xctestrunPath,
-    { [EXPORT_ENV]: exportDir, [PREVIEWS_ENV]: "1" },
-    only,
-  );
-  input.log("rendering previews");
-  const render = await runXcodebuild(
-    testWithoutBuildingArgv(xctestrunPath, input.target, input.onlyTesting, "render.xcresult"),
-    input.target,
-    { cwd: join(input.checkoutPath, dirOf(input.target)), signal: input.signal },
-  );
 
   // ── 4. import whatever it produced ──────────────────────────────────────
   const imported = await importExport({
@@ -448,12 +471,21 @@ export async function importExport(input: ImportInput): Promise<ImportResult> {
     }
   }
   await input.beforeWrite?.(incomingBytes);
+  let reservedBytes = incomingBytes;
   const names = new Set<string>();
-  let count = 0;
   let bytes = 0;
   let actualIncomingBytes = 0;
 
   await input.store.ensureLookDir(input.scopeKey, input.lookId);
+
+  interface StagedFrame {
+    name: string;
+    frameAbsPath: string;
+    thumbRelPath: string;
+    thumbAbsPath: string;
+    frame: Omit<NewFrame, "thumbRelPath">;
+  }
+  const staged: StagedFrame[] = [];
 
   for (const name of pngs) {
     let data: Buffer;
@@ -496,9 +528,13 @@ export async function importExport(input: ImportInput): Promise<ImportResult> {
     const { groupName, displayName } = describePreviewName(name);
 
     // The export belongs to project code and may still be changing after the
-    // directory preflight. Re-check the cumulative bytes actually opened so a
-    // grow-after-stat race cannot bypass the plugin's disk budget.
-    await input.beforeWrite?.(actualIncomingBytes);
+    // directory preflight. Re-check only if the cumulative bytes actually
+    // opened exceed what was already reserved upfront, avoiding N redundant
+    // prune passes on normal runs while still closing the grow-after-stat race.
+    if (actualIncomingBytes > reservedBytes) {
+      await input.beforeWrite?.(actualIncomingBytes);
+      reservedBytes = actualIncomingBytes;
+    }
 
     const written = await input.store.write(
       { scopeKey: input.scopeKey, lookId: input.lookId, relPath: name },
@@ -506,43 +542,62 @@ export async function importExport(input: ImportInput): Promise<ImportResult> {
     );
 
     const thumbRelPath = `${name.slice(0, -".png".length)}.thumb.jpg`;
+    const frameAbsPath = join(input.store.root, input.scopeKey, input.lookId, name);
     const thumbAbsPath = join(input.store.root, input.scopeKey, input.lookId, thumbRelPath);
-    const madeThumb = await downscale(
-      join(input.store.root, input.scopeKey, input.lookId, name),
+
+    staged.push({
+      name,
+      frameAbsPath,
+      thumbRelPath,
       thumbAbsPath,
-      THUMB_LONG_EDGE,
-    );
-    const thumbBytes = madeThumb
-      ? await stat(thumbAbsPath)
-          .then((info) => info.size)
-          .catch(() => 0)
-      : 0;
-
-    insertFrame(input.db, {
-      id: newFrameId(input.now()),
-      lookId: input.lookId,
-      identity: previewIdentity(name),
-      source: "preview",
-      displayName: sidecar.displayName ?? displayName,
-      groupName,
-      relPath: name,
-      thumbRelPath: madeThumb ? thumbRelPath : null,
-      width: size.width,
-      height: size.height,
-      contentHash: hashContent(data),
-      bytes: written,
-      diffThreshold: sidecar.diffThreshold ?? null,
-      sidecarJson,
-      foregroundBundleId: null,
-      capturedAt: input.now(),
+      frame: {
+        id: newFrameId(input.now()),
+        lookId: input.lookId,
+        identity: previewIdentity(name),
+        source: "preview",
+        displayName: sidecar.displayName ?? displayName,
+        groupName,
+        relPath: name,
+        width: size.width,
+        height: size.height,
+        contentHash: hashContent(data),
+        bytes: written,
+        diffThreshold: sidecar.diffThreshold ?? null,
+        sidecarJson,
+        foregroundBundleId: null,
+        capturedAt: input.now(),
+      },
     });
-
     names.add(name);
-    count += 1;
-    bytes += written + thumbBytes;
+    bytes += written;
   }
 
-  return { count, bytes, names };
+  // Generate thumbnails in bounded parallel batches (6 workers) instead of
+  // serial `sips` invocations, then persist all frame rows in one transaction.
+  const THUMB_CONCURRENCY = 6;
+  const rows: NewFrame[] = [];
+  for (let i = 0; i < staged.length; i += THUMB_CONCURRENCY) {
+    const slice = staged.slice(i, i + THUMB_CONCURRENCY);
+    const results = await Promise.all(
+      slice.map(async (item) => {
+        const madeThumb = await downscale(item.frameAbsPath, item.thumbAbsPath, THUMB_LONG_EDGE);
+        const thumbBytes = madeThumb
+          ? await stat(item.thumbAbsPath)
+              .then((info) => info.size)
+              .catch(() => 0)
+          : 0;
+        return { item, madeThumb, thumbBytes };
+      }),
+    );
+    for (const { item, madeThumb, thumbBytes } of results) {
+      bytes += thumbBytes;
+      rows.push({ ...item.frame, thumbRelPath: madeThumb ? item.thumbRelPath : null });
+    }
+  }
+
+  if (rows.length > 0) insertFrames(input.db, rows);
+
+  return { count: rows.length, bytes, names };
 }
 
 async function readRegularFile(path: string, limit: number): Promise<Buffer> {

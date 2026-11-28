@@ -6,8 +6,10 @@ import {
   grabFrame,
   MAX_JPEG_FRAME_BYTES,
   open,
+  snapshotJpeg,
   streamStatus,
 } from "../../src/sim/sim-host-client.js";
+import { parseServeSimMaxBitrate } from "../../src/sim/sim-host-sup.js";
 import type { Ctx } from "../../src/sim/context.js";
 import { makeCaptureTool, makeStreamStatusTool } from "../../src/sim/tools.js";
 
@@ -149,5 +151,82 @@ describe("stream status", () => {
       "Host fanout: 2 viewers; 1 upstream encoder",
     );
     expect(release).toHaveBeenCalledOnce();
+  });
+});
+
+describe("direct snapshot and stream idle timeout", () => {
+  it("reads snapshot.jpg directly and falls back to grabFrame on 503", async () => {
+    const directJpeg = Buffer.from([0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9]);
+    const fallbackJpeg = Buffer.from([0xff, 0xd8, 0xcc, 0xdd, 0xff, 0xd9]);
+    let failSnapshot = false;
+    const seenPaths: string[] = [];
+    const server = createServer((req, res) => {
+      seenPaths.push(req.url ?? "");
+      if (req.url?.endsWith("/snapshot.jpg")) {
+        if (failSnapshot) {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "image/jpeg" });
+        res.end(directJpeg);
+        return;
+      }
+      const header = Buffer.from(
+        `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${fallbackJpeg.length}\r\n\r\n`,
+      );
+      res.writeHead(200, { "content-type": "multipart/x-mixed-replace; boundary=frame" });
+      res.end(Buffer.concat([header, fallbackJpeg]));
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = {
+      port: (server.address() as AddressInfo).port,
+      secret: "s".repeat(43),
+      streamToken: "v".repeat(43),
+    };
+
+    expect(await snapshotJpeg(address, UDID)).toEqual(directJpeg);
+    failSnapshot = true;
+    expect(await snapshotJpeg(address, UDID)).toEqual(fallbackJpeg);
+    expect(seenPaths).toEqual([
+      `/helper/${UDID}/snapshot.jpg`,
+      `/helper/${UDID}/snapshot.jpg`,
+      `/helper/${UDID}/stream.mjpeg`,
+    ]);
+  });
+
+  it("clears the socket idle timeout after response headers arrive for long-lived streams", async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.write("head");
+      setTimeout(() => res.end("tail"), 90);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = {
+      port: (server.address() as AddressInfo).port,
+      secret: "s".repeat(43),
+      streamToken: "v".repeat(43),
+    };
+
+    const response = await open(address, {
+      method: "GET",
+      path: `/helper/${UDID}/stream.avcc`,
+      timeoutMs: 30,
+    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of response) chunks.push(chunk as Buffer);
+    expect(Buffer.concat(chunks).toString("utf8")).toBe("headtail");
+  });
+
+  it("validates SERVE_SIM_MAX_BITRATE before forwarding to the capture child", () => {
+    expect(parseServeSimMaxBitrate("12")).toBe("12");
+    expect(parseServeSimMaxBitrate(" 4.5 ")).toBe("4.5");
+    expect(parseServeSimMaxBitrate("0")).toBeUndefined();
+    expect(parseServeSimMaxBitrate("-5")).toBeUndefined();
+    expect(parseServeSimMaxBitrate("10000")).toBeUndefined();
+    expect(parseServeSimMaxBitrate("4; rm -rf /")).toBeUndefined();
+    expect(parseServeSimMaxBitrate(undefined)).toBeUndefined();
   });
 });

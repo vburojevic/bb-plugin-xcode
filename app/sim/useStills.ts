@@ -7,7 +7,7 @@
  * On error the durable state stays on screen. A panel that blanks during a
  * reconnect has told the user their run vanished.
  */
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   useBbContext,
   useRealtime,
@@ -81,7 +81,9 @@ const listeners = new Set<() => void>();
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 let rpc: Rpc | null = null;
 let inFlight = false;
-let queued = false;
+let hasQueued = false;
+let queuedLookId: string | undefined = undefined;
+let requestSeq = 0;
 
 function emit(patch: Partial<Snapshot>): void {
   snapshot = { ...snapshot, ...patch };
@@ -92,15 +94,18 @@ function refresh(lookId?: string): void {
   const client = rpc;
   if (client === null) return;
   if (inFlight) {
-    queued = true;
+    hasQueued = true;
+    queuedLookId = lookId;
     return;
   }
   inFlight = true;
+  const seq = ++requestSeq;
   Promise.allSettled([
     client.call("stillsLatest", lookId === undefined ? {} : { lookId }),
     client.call("onboardPlan", {}),
   ])
     .then(([latest, plan]) => {
+      if (seq !== requestSeq) return;
       const patch: Partial<Snapshot> = { error: null };
       if (latest.status === "fulfilled") patch.summary = latest.value as LookSummary;
       else patch.error = describe(latest.reason);
@@ -109,9 +114,11 @@ function refresh(lookId?: string): void {
     })
     .finally(() => {
       inFlight = false;
-      if (queued) {
-        queued = false;
-        refresh();
+      if (hasQueued) {
+        const nextLookId = queuedLookId;
+        hasQueued = false;
+        queuedLookId = undefined;
+        refresh(nextLookId);
       }
     });
 }
@@ -124,7 +131,9 @@ export function resetStillsStore(): void {
   snapshot = EMPTY;
   rpc = null;
   inFlight = false;
-  queued = false;
+  hasQueued = false;
+  queuedLookId = undefined;
+  requestSeq += 1;
   listeners.clear();
 }
 
@@ -159,8 +168,11 @@ export function useStills(lookId?: string) {
   });
 
   const connection = useRealtimeConnectionState();
+  const prevConnection = useRef(connection);
   useEffect(() => {
-    if (connection === "connected") refresh(lookId);
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected") refresh(lookId);
   }, [connection, lookId]);
 
   const run = useCallback(async () => {

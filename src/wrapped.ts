@@ -103,6 +103,7 @@ export async function startWrappedBuild(
       lastLivePublishAt = at;
       deps.publishLive({
         at,
+        kind: "live-progress",
         live: {
           section: progress.currentSection,
           opened: progress.sectionsOpened,
@@ -136,7 +137,7 @@ export async function startWrappedBuild(
         },
         Date.now(),
       );
-      await deps.collector.fullScan(Date.now(), deps.detachSignal);
+      await deps.collector.sweepOnly(Date.now(), deps.detachSignal);
       if (deps.isDisposed()) return outcome;
       deps.publishSoon();
       deps.log.info(

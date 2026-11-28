@@ -37,7 +37,13 @@ import { streamHudText, streamViewerId } from "./stream-telemetry";
 import type { StreamEvent } from "./touch-channel";
 import { useStream } from "./useStream";
 import { RetryBudget } from "./reconnect-policy";
-import { submitLiveStreamSample, type DeviceList, type LiveState } from "./useLive";
+import {
+  clearLivePanelVisibility,
+  submitLiveStreamSample,
+  syncLivePanelVisibility,
+  type DeviceList,
+  type LiveState,
+} from "./useLive";
 import type { Step } from "../../src/sim/steps.js";
 import type { LiveStreamSample } from "../../src/sim/contract.js";
 
@@ -55,7 +61,7 @@ const STALL_AFTER_MS = 12_000;
 export interface LivePanelProps {
   state: LiveState | null;
   devices: DeviceList | null;
-  onStart: (device?: string) => void;
+  onStart: (device?: string) => void | Promise<unknown>;
   onRefresh: () => void;
   onStall: () => void;
   /** Frames resumed after a stall; the server can take the sentence back. */
@@ -68,6 +74,10 @@ export interface LivePanelProps {
   belowMeta?: React.ReactNode;
   /** Rendered along the bottom edge. */
   controls?: React.ReactNode;
+  /** False when hosted in a hidden thread side-panel tab; pauses stream & reattach. */
+  tabVisible?: boolean;
+  /** Raw rejecting start promise used for automatic parked-host reattach. */
+  onReattach?: (udid: string) => Promise<unknown>;
 }
 
 export function LivePanel({
@@ -82,6 +92,8 @@ export function LivePanel({
   onInput,
   belowMeta,
   controls,
+  tabVisible = true,
+  onReattach,
 }: LivePanelProps) {
   const [streamFailed, setStreamFailed] = useState(false);
   const [manualRetry, setManualRetry] = useState(0);
@@ -146,6 +158,8 @@ export function LivePanel({
         onStreamRecovered={markStreamRecovered}
         manualRetry={manualRetry}
         onStats={onStreamStats}
+        tabVisible={tabVisible}
+        onReattach={onReattach ?? ((udid) => Promise.resolve(onStart(udid)))}
       />
 
       {meta !== null ? (
@@ -196,6 +210,8 @@ interface LiveFrameProps {
   manualRetry: number;
   /** Reports the rung and event-derived health for the meta line. */
   onStats: (source: StreamSource | null, telemetry: LiveStreamSample | null) => void;
+  tabVisible: boolean;
+  onReattach: (udid: string) => Promise<unknown>;
 }
 
 function LiveFrame({
@@ -210,6 +226,8 @@ function LiveFrame({
   onStreamRecovered,
   manualRetry,
   onStats,
+  tabVisible,
+  onReattach,
 }: LiveFrameProps) {
   const proxiedUrl = state?.streamUrl ?? null;
   const directUrl = state?.directStreamUrl ?? null;
@@ -221,7 +239,23 @@ function LiveFrame({
       ? { aspectRatio: `${screen.width} / ${screen.height}` }
       : undefined;
 
-  const visible = useDocumentVisible();
+  const documentVisible = useDocumentVisible();
+  const visible = documentVisible && tabVisible;
+  const panelTokenRef = useRef<symbol | null>(null);
+  panelTokenRef.current ??= Symbol("live-panel");
+  const onReattachRef = useRef(onReattach);
+  onReattachRef.current = onReattach;
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  useEffect(() => {
+    syncLivePanelVisibility(panelTokenRef.current!, state, visible, (udid) =>
+      onReattachRef.current(udid),
+    );
+  }, [state, visible]);
+  useEffect(() => {
+    const token = panelTokenRef.current!;
+    return () => clearLivePanelVisibility(token, stateRef.current);
+  }, []);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const viewerId = useRef<string | null>(null);

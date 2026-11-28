@@ -290,5 +290,36 @@ describe("getRunByBundlePath", () => {
 
     store.markSeen("bundle-scanned:/b/b.xcresult", NOW);
     expect(store.listUnscannedBundlePaths()).toEqual(["/b/a.xcresult"]);
+
+    // Marking an un-detailed bundle scanned (refused or corrupt) removes it so
+    // sweeps do not re-stat it every 4 seconds forever.
+    store.markSeen("bundle-scanned:/b/a.xcresult", NOW);
+    expect(store.listUnscannedBundlePaths()).toEqual([]);
+  });
+
+  it("answers hasRemoteWork with cheap existence checks", () => {
+    const store = makeStore();
+    expect(store.hasRemoteWork()).toBe(false);
+
+    store.insertRun(
+      run("w:abc-1", { hostId: "host_mbp", status: "running", bundlePath: "/mbp/a.xcresult" }),
+    );
+    expect(store.hasRemoteWork()).toBe(true);
+
+    store.updateRun(
+      run("w:abc-1", {
+        hostId: "host_mbp",
+        status: "passed",
+        statusRank: 2,
+        bundlePath: "/mbp/a.xcresult",
+        detailed: false,
+      }),
+    );
+    store.markRemoteSettled("w:abc-1", NOW);
+    // Bundle still unscanned -> still has remote work.
+    expect(store.hasRemoteWork()).toBe(true);
+
+    store.markSeen("bundle-scanned:/mbp/a.xcresult", NOW);
+    expect(store.hasRemoteWork()).toBe(false);
   });
 });

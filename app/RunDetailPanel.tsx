@@ -2,8 +2,8 @@
  * Detail for the selected run, beside the list (never over it).
  */
 
-import { useEffect, useState } from "react";
-import { useRpc } from "@get-bb/plugin-sdk/app";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
+import { XCODE_CHANNEL, isLiveProgressPayload } from "../src/channel";
 import type { rpcContract } from "../src/contract";
 import {
   type RunKind,
@@ -98,6 +99,7 @@ export function RunDetailPanel({
   closable?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const connection = useRealtimeConnectionState();
   const [run, setRun] = useState<DetailRun | null>(null);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [tests, setTests] = useState<TestResult[]>([]);
@@ -105,34 +107,49 @@ export function RunDetailPanel({
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [tab, setTab] = useState<"issues" | "tests" | "command">("issues");
   const [userPickedTab, setUserPickedTab] = useState(false);
+  const reqSeq = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
-  const load = (id: string, quiet = false): void => {
-    if (!quiet) {
-      setLoading(true);
-      setFetchError(null);
-    }
-    void rpc
-      .call("runDetail", { id })
-      .then((result) => {
+  const load = useCallback(
+    (id: string, quiet = false): void => {
+      const seq = ++reqSeq.current;
+      if (!quiet) {
+        setLoading(true);
         setFetchError(null);
-        setRun(result.run as DetailRun | null);
-        setFindings(result.findings as Finding[]);
-        setTests(result.tests as TestResult[]);
-      })
-      .catch((error: unknown) => {
-        if (!quiet) {
-          setFetchError(error instanceof Error ? error.message : String(error));
-        }
-      })
-      .finally(() => setLoading(false));
-  };
+      }
+      void rpc
+        .call("runDetail", { id })
+        .then((result) => {
+          if (!mounted.current || seq !== reqSeq.current) return;
+          setFetchError(null);
+          setRun(result.run as DetailRun | null);
+          setFindings(result.findings as Finding[]);
+          setTests(result.tests as TestResult[]);
+        })
+        .catch((error: unknown) => {
+          if (!mounted.current || seq !== reqSeq.current) return;
+          if (!quiet) {
+            setFetchError(error instanceof Error ? error.message : String(error));
+          }
+        })
+        .finally(() => {
+          if (mounted.current && seq === reqSeq.current) setLoading(false);
+        });
+    },
+    [rpc],
+  );
 
   useEffect(() => {
     setUserPickedTab(false);
     setTab("issues");
     load(runId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runId]);
+  }, [runId, load]);
 
   const hasFailedTests = tests.some((test) => test.status === "failed");
   useEffect(() => {
@@ -142,14 +159,51 @@ export function RunDetailPanel({
   }, [userPickedTab, hasFailedTests]);
 
   const active = run?.status === "running" || run?.status === "finishing";
-  useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(() => load(runId, true), 3000);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, runId]);
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
-  const now = useNow(active);
+  // Replace blind 3s polling with event-driven realtime updates while active,
+  // trailing-edge throttled to 1s so rapid state transitions collapse cleanly.
+  const throttleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastQuietAt = useRef(0);
+  const scheduleQuietRefresh = useCallback(() => {
+    if (!activeRef.current || throttleTimer.current !== null) return;
+    const wait = Math.max(0, 1_000 - (Date.now() - lastQuietAt.current));
+    throttleTimer.current = setTimeout(() => {
+      throttleTimer.current = null;
+      if (!mounted.current || !activeRef.current) return;
+      lastQuietAt.current = Date.now();
+      load(runId, true);
+    }, wait);
+  }, [load, runId]);
+
+  useEffect(
+    () => () => {
+      if (throttleTimer.current !== null) {
+        clearTimeout(throttleTimer.current);
+        throttleTimer.current = null;
+      }
+    },
+    [runId],
+  );
+
+  const onRealtime = useCallback(
+    (payload: unknown) => {
+      if (!activeRef.current || isLiveProgressPayload(payload)) return;
+      scheduleQuietRefresh();
+    },
+    [scheduleQuietRefresh],
+  );
+  useRealtime(XCODE_CHANNEL, onRealtime);
+
+  const prevConnection = useRef(connection);
+  useEffect(() => {
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected" && activeRef.current) {
+      load(runId, true);
+    }
+  }, [connection, load, runId]);
 
   if (loading && !run) {
     return (
@@ -187,10 +241,6 @@ export function RunDetailPanel({
   }
 
   const failedTests = tests.filter((test) => test.status === "failed");
-  const elapsed =
-    run.status === "running"
-      ? Math.max(0, now - run.startedAt)
-      : run.durationMs;
 
   return (
     <Shell onClose={onClose} showBack={showBack} closable={closable} title={runTitle(run)}>
@@ -210,9 +260,7 @@ export function RunDetailPanel({
                 {statusLabel(run.status)}
               </span>
             </span>
-            <span className="text-sm tabular-nums text-muted-foreground">
-              {run.status === "finishing" ? "finishing…" : formatDuration(elapsed)}
-            </span>
+            <DetailElapsed run={run} />
           </div>
 
           {run.status === "running" ? (
@@ -286,6 +334,19 @@ export function RunDetailPanel({
         </Tabs>
       </div>
     </Shell>
+  );
+}
+
+function DetailElapsed({ run }: { run: DetailRun }) {
+  const now = useNow(run.status === "running");
+  const elapsed =
+    run.status === "running"
+      ? Math.max(0, now - run.startedAt)
+      : run.durationMs;
+  return (
+    <span className="text-sm tabular-nums text-muted-foreground">
+      {run.status === "finishing" ? "finishing…" : formatDuration(elapsed)}
+    </span>
   );
 }
 

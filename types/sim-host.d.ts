@@ -10,6 +10,7 @@ declare module "*/sim-host.mjs" {
   export const SECRET_HEADER: string;
   export const MAX_CONTROL_BODY_BYTES: number;
   export const MAX_SCRUBBED_JSON_BYTES: number;
+  export const MAX_SNAPSHOT_RESPONSES: number;
   export function createFilteredServer(
     middleware: unknown,
     secret: string,

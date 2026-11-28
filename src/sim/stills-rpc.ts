@@ -13,7 +13,7 @@ import type { Ctx, ThreadScope } from "./context.js";
 import { deviceKey, previewIdentity, type Look, type VerdictStatus } from "./model.js";
 import {
   addLookBytes,
-  changeFrequency,
+  changeFrequenciesBatch,
   getBaseline,
   getIdentityBaselines,
   getLook,
@@ -37,7 +37,7 @@ import { bannerRows, changedIdentitiesOf } from "./banner.js";
 import { demoBanner } from "./demos.js";
 import { isFlaky } from "./model.js";
 import { summarize, rekeySentence, rekeyPrimaryLabel, truncationSentence, type VerdictRow } from "./verdict.js";
-import { applyThreshold, compareCheaply, runOdiff, type FramePair } from "./diff.js";
+import { applyThreshold, compareCheaply, OdiffPool, type FramePair } from "./diff.js";
 import { beginLook, onlyTestingFor, runStills } from "./stills.js";
 import { destinationFor, type BuildTarget } from "./xcodebuild.js";
 import { buildPlan, existingDependency, findCandidates, describeDetection } from "./onboard.js";
@@ -413,6 +413,7 @@ export function makeStillsHandlers(ctx: Ctx) {
         };
       }
       const written = await ctx.writeOnboardingFiles(scope, plan.files);
+      ctx.detection.clear();
       return { written, manualSteps: plan.manualSteps, error: null };
     },
   };
@@ -436,11 +437,12 @@ export async function summarizeLook(ctx: Ctx, look: Look) {
 
   const rows: VerdictRow[] = [];
   const identities = new Set([...byIdentity.keys(), ...verdictByIdentity.keys()]);
+  const frequencies = changeFrequenciesBatch(ctx.db, look.scopeKey, [...identities], FLAKY_WINDOW);
   for (const identity of identities) {
     const frame = byIdentity.get(identity) ?? null;
     const verdict = verdictByIdentity.get(identity);
     const status: VerdictStatus = verdict?.status ?? (baseLook === null ? "added" : "unchanged");
-    const frequency = changeFrequency(ctx.db, look.scopeKey, identity, FLAKY_WINDOW);
+    const frequency = frequencies.get(identity) ?? { changedRuns: 0, totalRuns: 0 };
     const flaky = isFlaky(frequency.changedRuns, frequency.totalRuns);
     rows.push({
       identity,
@@ -742,7 +744,7 @@ export async function runAndCompare(ctx: Ctx, request: RunRequest, signal: Abort
 
   if (result.frameCount > 0) {
     try {
-      await compareAgainstBaseline(ctx, lookId, result.missing, request);
+      await compareAgainstBaseline(ctx, lookId, result.missing, request, signal);
     } catch (error) {
       ctx.log(
         "warn",
@@ -766,6 +768,7 @@ export async function compareAgainstBaseline(
   lookId: string,
   missingNames: readonly string[],
   request: RunRequest,
+  signal?: AbortSignal,
 ): Promise<void> {
   const look = getLook(ctx.db, lookId);
   if (look === null) return;
@@ -776,18 +779,41 @@ export async function compareAgainstBaseline(
   const baseLookId = runBaseline?.lookId ?? fallback?.id ?? null;
 
   const headFrames = listFrames(ctx.db, lookId);
+  const headByIdentity = new Map(headFrames.map((frame) => [frame.identity, frame]));
   const missing = new Set(missingNames.map((name) => previewIdentity(name)));
 
   // Frames from every base a row might resolve to, loaded once.
   const framesOf = makeLookFrameLookup(ctx.db);
 
-  const verdicts = [];
-  const identities = new Set([...headFrames.map((frame) => frame.identity), ...missing]);
+  const verdicts: Array<{
+    lookId: string;
+    baseLookId: string | null;
+    identity: string;
+    status: VerdictStatus;
+    diffRatio: number | null;
+    diffPixels: number | null;
+    maskRelPath: string | null;
+    error: string | null;
+  }> = [];
+  const identities = new Set([...headByIdentity.keys(), ...missing]);
   let undiffed = false;
   let maskBytes = 0;
 
+  interface DiffJob {
+    identity: string;
+    baseFor: string;
+    maskRelPath: string;
+    basePath: string;
+    headPath: string;
+    maskPath: string;
+    width: number;
+    height: number;
+    diffThreshold: number | null;
+  }
+  const pendingDiffs: DiffJob[] = [];
+
   for (const identity of identities) {
-    const head = headFrames.find((frame) => frame.identity === identity) ?? null;
+    const head = headByIdentity.get(identity) ?? null;
     const baseFor = identityBaselines.get(identity)?.lookId ?? baseLookId;
     const base = baseFor === null ? null : (framesOf(baseFor).get(identity) ?? null);
 
@@ -859,41 +885,73 @@ export async function compareAgainstBaseline(
     });
     if (basePath === null || headPath === null || maskPath === null) continue;
 
-    const output = await runOdiff({
-      odiffPath: request.odiffPath,
+    pendingDiffs.push({
+      identity,
+      baseFor,
+      maskRelPath,
       basePath,
       headPath,
       maskPath,
       width: head.width,
       height: head.height,
+      diffThreshold: head.diffThreshold,
     });
-    const status = applyThreshold(output, head.diffThreshold, request.globalThreshold);
-    const keepMask = status === "changed" && output.maskWritten;
-    if (keepMask) {
-      maskBytes += await stat(maskPath)
-        .then((info) => info.size)
-        .catch(() => 0);
-    } else if (output.maskWritten) {
-      await rm(maskPath, { force: true }).catch(() => undefined);
+  }
+
+  if (pendingDiffs.length > 0 && request.odiffPath !== null) {
+    const concurrency = Math.min(4, pendingDiffs.length);
+    const pool = new OdiffPool(request.odiffPath, concurrency);
+    let cursor = 0;
+    try {
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          if (signal?.aborted) return;
+          const index = cursor++;
+          const job = pendingDiffs[index];
+          if (job === undefined) return;
+          const output = await pool.compare({
+            basePath: job.basePath,
+            headPath: job.headPath,
+            maskPath: job.maskPath,
+            width: job.width,
+            height: job.height,
+            signal,
+          });
+          const status = applyThreshold(output, job.diffThreshold, request.globalThreshold);
+          const keepMask = status === "changed" && output.maskWritten;
+          if (keepMask) {
+            maskBytes += await stat(job.maskPath)
+              .then((info) => info.size)
+              .catch(() => 0);
+          } else if (output.maskWritten) {
+            await rm(job.maskPath, { force: true }).catch(() => undefined);
+          }
+          verdicts.push({
+            lookId,
+            baseLookId: job.baseFor,
+            identity: job.identity,
+            status,
+            diffRatio: output.diffRatio,
+            diffPixels: output.diffPixels,
+            maskRelPath: keepMask ? job.maskRelPath : null,
+            error: output.error,
+          });
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      if (signal?.aborted) {
+        throw new Error("Comparison aborted.");
+      }
+    } finally {
+      pool.stop();
     }
-    verdicts.push({
-      lookId,
-      baseLookId: baseFor,
-      identity,
-      status,
-      diffRatio: output.diffRatio,
-      diffPixels: output.diffPixels,
-      maskRelPath: keepMask ? maskRelPath : null,
-      error: output.error,
-    });
   }
 
   // Anything in the base that the head no longer has is `removed` — which is a
   // different fact from `missing`, and the manifest is what tells them apart.
   if (baseLookId !== null) {
-    const headIdentities = new Set(headFrames.map((frame) => frame.identity));
     for (const [identity] of framesOf(baseLookId)) {
-      if (headIdentities.has(identity) || missing.has(identity)) continue;
+      if (headByIdentity.has(identity) || missing.has(identity)) continue;
       verdicts.push({
         lookId,
         baseLookId,

@@ -43,7 +43,11 @@ import { runAndCompare, summarizeLook } from "./stills-rpc.js";
 import { detectProject, findCandidates, shapeOf } from "./onboard.js";
 import { DetectCache } from "./detect-cache.js";
 import { deviceKey } from "./model.js";
-import { findDeviceByNameOrUdid, pickDefaultDevice } from "./devices.js";
+import {
+  findDeviceByNameOrUdid,
+  resolveOrCreateStillsDevice,
+  scaleForDevice,
+} from "./devices.js";
 import {
   GLOBAL_INSTRUCTIONS,
   makeCaptureTool,
@@ -413,7 +417,9 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       const devices = await driver.list();
       const wanted = deviceQuery ?? settings.stillsDevice;
       const device =
-        wanted.trim() === "" ? pickDefaultDevice(devices) : findDeviceByNameOrUdid(devices, wanted);
+        wanted.trim() === ""
+          ? await resolveOrCreateStillsDevice(driver, devices)
+          : findDeviceByNameOrUdid(devices, wanted);
       if (device === null) {
         throw new Error(
           wanted.trim() === ""
@@ -435,7 +441,21 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
         );
       }
 
-      const project = await detectProject(scope.scope.checkoutPath, candidate, settings.scheme);
+      const detectRequest = {
+        checkoutPath: scope.scope.checkoutPath,
+        relPath: candidate.relPath,
+        scheme: settings.scheme,
+      };
+      const cachedProject = detection.peekFresh(detectRequest);
+      const project =
+        cachedProject !== null &&
+        cachedProject.scheme !== null &&
+        cachedProject.snapshotTestTarget !== null
+          ? cachedProject
+          : await detection.refreshNow(detectRequest);
+      if (project === null) {
+        throw new Error(`Could not inspect ${candidate.relPath} with xcodebuild.`);
+      }
       const scheme = project.scheme;
       if (scheme === null) {
         // Twelve schemes must not silently resolve to one.
@@ -453,7 +473,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
       const head = await gitHead(scope.scope.checkoutPath);
       const probes = await getPreflight();
-      const scale = 3;
+      const scale = scaleForDevice(device);
       const derived = join(dataDir, "derived", scope.scope.scopeKey);
       const key = deviceKey({
         name: device.name,

@@ -32,6 +32,7 @@ import { useEffect, useRef, useState } from "react";
 import { createMjpegParser } from "./mjpeg-frames";
 import { MjpegAdmission, pullMjpegFrames } from "./mjpeg-admission";
 import {
+  DecoderDrainTimeoutError,
   DecoderGeneration,
   DECODER_DRAIN_TIMEOUT_MS,
   shouldDropToKeyframe,
@@ -83,6 +84,9 @@ export interface StreamStats {
  * cannot be stale, and every consumer here wants "has anything arrived lately"
  * rather than the frame itself.
  */
+/** Throttle React HUD/frame-counter state updates so 60 fps canvas paints stay off React's reconciler. */
+const REACT_PUBLISH_INTERVAL_MS = 500;
+
 export function useStream(
   source: StreamSource | null,
   canvasRef: React.RefObject<HTMLCanvasElement | null>,
@@ -93,8 +97,10 @@ export function useStream(
 ): StreamStats {
   const [frames, setFrames] = useState(0);
   const [telemetry, setTelemetry] = useState<LiveStreamSample | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [recovered, setRecovered] = useState(false);
+  // Keyed by URL so advancing the source ladder synchronously resets `failed`
+  // and `recovered` in the same render without a one-render stale-state race.
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [recoveredUrl, setRecoveredUrl] = useState<string | null>(null);
   // Counted outside React so a burst of frames is one render, not thirty.
   const counter = useRef(0);
   const url = source?.url ?? null;
@@ -103,12 +109,31 @@ export function useStream(
   const reconnects = useRef(0);
   const started = useRef(false);
 
+  const failed = url !== null && failedUrl === url;
+  const recovered = url !== null && recoveredUrl === url;
+
+  // Keep volatile geometry and callback refs out of the stream effect's deps so
+  // device rotation or callback identity churn never tears down the video stream.
+  const onSampleRef = useRef(telemetryConfig.onSample);
+  onSampleRef.current = telemetryConfig.onSample;
+  const logicalSizeRef = useRef({
+    width: telemetryConfig.logicalWidth,
+    height: telemetryConfig.logicalHeight,
+  });
+  logicalSizeRef.current = {
+    width: telemetryConfig.logicalWidth,
+    height: telemetryConfig.logicalHeight,
+  };
+  const trackerRef = useRef<StreamTelemetry | null>(null);
+
   useEffect(() => {
-    setFailed(false);
+    trackerRef.current?.setLogicalSize(telemetryConfig.logicalWidth, telemetryConfig.logicalHeight);
+  }, [telemetryConfig.logicalWidth, telemetryConfig.logicalHeight]);
+
+  useEffect(() => {
+    counter.current = 0;
     setFrames(0);
     setTelemetry(null);
-    setRecovered(false);
-    counter.current = 0;
   }, [url]);
 
   useEffect(() => {
@@ -121,7 +146,8 @@ export function useStream(
     counter.current = 0;
     setFrames(0);
     setTelemetry(null);
-    setRecovered(false);
+    setFailedUrl((current) => (current === url ? null : current));
+    setRecoveredUrl((current) => (current === url ? null : current));
 
     if (started.current) reconnects.current += 1;
     started.current = true;
@@ -132,16 +158,18 @@ export function useStream(
       codec,
       route,
       qualityProfile: telemetryConfig.qualityProfile,
-      logicalWidth: telemetryConfig.logicalWidth,
-      logicalHeight: telemetryConfig.logicalHeight,
+      logicalWidth: logicalSizeRef.current.width,
+      logicalHeight: logicalSizeRef.current.height,
       reconnects: reconnects.current,
     });
+    trackerRef.current = tracker;
 
     const abort = new AbortController();
     let decoderOwner: DecoderGeneration<VideoDecoder, VideoFrame, DOMException> | null = null;
     let disposed = false;
     let frameIndex = 0;
-    let painting = false;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastReactPublishAt = 0;
     let recoveryProven = false;
     /**
      * Only the newest frame may paint. Bitmaps decode asynchronously, and
@@ -153,23 +181,34 @@ export function useStream(
     let latestTelemetry: LiveStreamSample | null = null;
     const syncGate = new H264SyncGate();
     const packetsByTimestamp = new Map<number, PacketEvent>();
+    let lastSubmittedPacket: PacketEvent | null = null;
 
     const context = canvas.getContext("2d", { alpha: false });
 
-    const publish = (update: TelemetryUpdate, painted: boolean): void => {
+    const flushReactState = (): void => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (disposed) return;
+      lastReactPublishAt = performance.now();
+      setFrames(counter.current);
+      setTelemetry(latestTelemetry);
+    };
+
+    const publish = (update: TelemetryUpdate, painted: boolean, immediate = false): void => {
       if (painted) counter.current += 1;
       latestTelemetry = update.sample;
-      if (update.reason !== null) telemetryConfig.onSample(update.sample);
-      // Coalesce: the watchdog and HUD need current truth, not one React render
-      // per packet. Exceptional samples still cross RPC immediately above.
-      if (!painting) {
-        painting = true;
-        requestAnimationFrame(() => {
-          painting = false;
-          if (disposed) return;
-          setFrames(counter.current);
-          setTelemetry(latestTelemetry);
-        });
+      if (update.reason !== null) onSampleRef.current(update.sample);
+      const isFirstPaint = painted && counter.current === 1;
+      const now = performance.now();
+      if (immediate || isFirstPaint || now - lastReactPublishAt >= REACT_PUBLISH_INTERVAL_MS) {
+        flushReactState();
+        return;
+      }
+      if (flushTimer === null) {
+        const wait = Math.max(0, REACT_PUBLISH_INTERVAL_MS - (now - lastReactPublishAt));
+        flushTimer = setTimeout(flushReactState, wait);
       }
     };
 
@@ -189,9 +228,11 @@ export function useStream(
         canvas.height = codedHeight;
       }
       context.drawImage(source, 0, 0, codedWidth, codedHeight);
+      let justRecovered = false;
       if (!recoveryProven && isStreamRecoveryEvidence(codec, paintKind)) {
         recoveryProven = true;
-        setRecovered(true);
+        justRecovered = true;
+        setRecoveredUrl(url);
       }
       publish(
         tracker.paint({
@@ -203,6 +244,7 @@ export function useStream(
           ...(surfaceId === undefined ? {} : { surfaceId }),
         }),
         true,
+        justRecovered,
       );
     };
 
@@ -249,17 +291,18 @@ export function useStream(
 
     const fail = (): void => {
       if (disposed) return;
-      publish(tracker.failure(), false);
-      setFailed(true);
+      publish(tracker.failure(), false, true);
+      setFailedUrl(url);
     };
 
-    publish(tracker.configure(), false);
+    publish(tracker.configure(), false, true);
 
     const publishResync = (cause: H264ResyncCause | null): void => {
       if (cause !== null) publish(tracker.resync(cause), false);
     };
 
     const rememberPacket = (timestamp: number, packet: PacketEvent): void => {
+      lastSubmittedPacket = packet;
       packetsByTimestamp.set(timestamp, packet);
       if (packetsByTimestamp.size <= 64) return;
       const oldest = packetsByTimestamp.keys().next().value as number | undefined;
@@ -275,6 +318,7 @@ export function useStream(
 
     const publishDiscontinuity = (): void => {
       packetsByTimestamp.clear();
+      lastSubmittedPacket = null;
       publish(tracker.discontinuity(), false);
       publishResync(syncGate.discontinuity());
     };
@@ -303,6 +347,7 @@ export function useStream(
       const recovery = syncGate.decoderError();
       publishResync(recovery.resync);
       packetsByTimestamp.clear();
+      lastSubmittedPacket = null;
       if (recovery.configuration === null || !installDecoder(recovery.configuration)) fail();
     };
 
@@ -312,8 +357,8 @@ export function useStream(
         // Decoder output is ordered within one generation. Bitmap work and
         // callbacks from replaced generations lose ownership independently.
         paintSeq += 1;
-        const packet = packetsByTimestamp.get(videoFrame.timestamp);
-        if (packet === undefined) return;
+        const packet = packetsByTimestamp.get(videoFrame.timestamp) ?? lastSubmittedPacket;
+        if (packet === null) return;
         packetsByTimestamp.delete(videoFrame.timestamp);
         paint(videoFrame, videoFrame.displayWidth, videoFrame.displayHeight, packet, "decoded");
       },
@@ -331,10 +376,10 @@ export function useStream(
         arrivedAtMs: number,
         decoderQueue: number,
       ): PacketEvent & { timestampMicros: number } => {
-        if (frame.version === 1) frameIndex += 1;
+        if (frame.version === 1 && frame.kind !== FRAME_JPEG) frameIndex += 1;
         const evidence = videoPacketEvidence(frame, {
-          sequence: frameIndex,
-          timestampMicros: timestampFor(frameIndex),
+          sequence: frame.kind === FRAME_JPEG ? 0 : frameIndex,
+          timestampMicros: frame.kind === FRAME_JPEG ? 0 : timestampFor(frameIndex),
         });
         return {
           ...evidence,
@@ -354,11 +399,19 @@ export function useStream(
           pullDecoder.state === "configured" &&
           shouldPauseForDecoder(pullDecoder.decodeQueueSize)
         ) {
-          await waitForDecoderDrain(pullDecoder, {
-            signal: abort.signal,
-            current: () => decoderOwner?.current === pullDecoder,
-            timeoutMs: DECODER_DRAIN_TIMEOUT_MS,
-          });
+          try {
+            await waitForDecoderDrain(pullDecoder, {
+              signal: abort.signal,
+              current: () => decoderOwner?.current === pullDecoder,
+              timeoutMs: DECODER_DRAIN_TIMEOUT_MS,
+            });
+          } catch (error) {
+            if (error instanceof DecoderDrainTimeoutError) {
+              recoverDecoder();
+            } else {
+              throw error;
+            }
+          }
           continue;
         }
 
@@ -372,9 +425,10 @@ export function useStream(
           switch (frame.kind) {
             case FRAME_JPEG:
               // The instant first paint, before the decoder is configured.
+              // Keep bootstrap JPEG out of H.264 sequence continuity tracking
+              // because the v2 envelope does not advance sequence for JPEG.
               {
                 const packet = evidenceFor(frame, arrivedAtMs, pendingBootstrapBitmaps + 1);
-                publishH264Packet(packet);
                 paintBootstrapJpeg(frame.data, packet);
               }
               break;
@@ -386,6 +440,7 @@ export function useStream(
               }
               publishResync(decision.resync);
               packetsByTimestamp.clear();
+              lastSubmittedPacket = null;
               if (!installDecoder(decision.configuration)) {
                 fail();
                 return;
@@ -535,7 +590,12 @@ export function useStream(
 
     return () => {
       disposed = true;
-      telemetryConfig.onSample(tracker.close().sample);
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (trackerRef.current === tracker) trackerRef.current = null;
+      onSampleRef.current(tracker.close().sample);
       abort.abort();
       decoderOwner?.close();
     };
@@ -549,9 +609,6 @@ export function useStream(
     telemetryConfig.deviceUdid,
     telemetryConfig.hostGeneration,
     telemetryConfig.qualityProfile,
-    telemetryConfig.logicalWidth,
-    telemetryConfig.logicalHeight,
-    telemetryConfig.onSample,
   ]);
 
   return { frames, telemetry, failed, recovered };

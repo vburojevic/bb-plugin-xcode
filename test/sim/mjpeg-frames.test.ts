@@ -124,4 +124,13 @@ describe("the MJPEG parser", () => {
     );
     expect(() => parser.push(bogus)).toThrow(MjpegParseError);
   });
+
+  it("refuses a header exceeding 64 KiB even when its terminator arrives in the same chunk", () => {
+    const parser = createMjpegParser();
+    const padding = "x".repeat(65 * 1024);
+    const oversized = new TextEncoder().encode(
+      `--frame\r\nX-Pad: ${padding}\r\nContent-Length: 10\r\n\r\n`,
+    );
+    expect(() => parser.push(oversized)).toThrow(MjpegParseError);
+  });
 });
