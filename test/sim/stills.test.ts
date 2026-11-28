@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import BetterSqlite3 from "better-sqlite3";
 import {
   appendFileSync,
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -38,8 +39,23 @@ import {
   explainEmptyRender,
   explainNoTestAction,
 } from "../../src/sim/stills.js";
-import { listFrames, insertLook } from "../../src/sim/frames.js";
-import { compareCheaply, parseOdiffOutput, ratioFrom, runOdiff, applyThreshold } from "../../src/sim/diff.js";
+import {
+  changeFrequenciesBatch,
+  changeFrequency,
+  identityHistory,
+  insertLook,
+  insertVerdicts,
+  listFrames,
+} from "../../src/sim/frames.js";
+import {
+  applyThreshold,
+  compareCheaply,
+  OdiffPool,
+  parseOdiffOutput,
+  ratioFrom,
+  runOdiff,
+} from "../../src/sim/diff.js";
+import { resolveOdiff } from "../../src/sim/preflight.js";
 import {
   summarize,
   describeEmpty,
@@ -48,7 +64,13 @@ import {
   rekeyPrimaryLabel,
   truncationSentence,
 } from "../../src/sim/verdict.js";
-import { findTestTargets, findXctestrunFiles, keyPath, schemeOf } from "../../src/sim/xctestrun.js";
+import {
+  findTestTargets,
+  findXctestrunFiles,
+  keyPath,
+  schemeOf,
+  TEMP_XCTESTRUN_PREFIX,
+} from "../../src/sim/xctestrun.js";
 import {
   buildForTestingArgv,
   destinationFor,
@@ -58,7 +80,8 @@ import {
 import type { Look } from "../../src/sim/model.js";
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/export", import.meta.url));
-const ODIFF = fileURLToPath(new URL("../../node_modules/odiff-bin/bin/odiff", import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const ODIFF = resolveOdiff(REPO_ROOT) ?? "";
 
 const temps: string[] = [];
 afterEach(() => {
@@ -179,6 +202,26 @@ describe("importing a recorded export", () => {
     });
     expect(reserved).toBeGreaterThan(0);
     expect(result.count).toBe(1);
+    db.close();
+  });
+
+  it("calls beforeWrite once across a multi-frame non-growing export", async () => {
+    const { db, store } = scratch();
+    seedLook(db, "lk_batch_budget", 2);
+    const checks: number[] = [];
+    const result = await importExport({
+      db,
+      store,
+      lookId: "lk_batch_budget",
+      scopeKey: "scope",
+      exportDir: join(FIXTURES, "head"),
+      now: () => 2,
+      beforeWrite: async (bytes) => {
+        checks.push(bytes);
+      },
+    });
+    expect(result.count).toBe(7);
+    expect(checks).toHaveLength(1);
     db.close();
   });
 
@@ -432,6 +475,169 @@ describe.skipIf(!existsSync(ODIFF))("odiff, for real", () => {
     });
     expect(output.status).toBe("unchanged");
     expect(existsSync(join(dir, "mask.png"))).toBe(false);
+  });
+
+  it("pools odiff --server across concurrent pixel, layout, and identical diffs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xcsim-odiff-pool-"));
+    temps.push(dir);
+    const pool = new OdiffPool(ODIFF, 2);
+    try {
+      const [changed, layout, identical, changedAgain] = await Promise.all([
+        pool.compare({
+          basePath: png("base.png"),
+          headPath: png("changed-tiny.png"),
+          maskPath: join(dir, "mask1.png"),
+          width: 8,
+          height: 8,
+        }),
+        pool.compare({
+          basePath: png("base.png"),
+          headPath: png("layout.png"),
+          maskPath: join(dir, "mask2.png"),
+          width: 8,
+          height: 10,
+        }),
+        pool.compare({
+          basePath: png("base.png"),
+          headPath: png("identical.png"),
+          maskPath: join(dir, "mask3.png"),
+          width: 8,
+          height: 8,
+        }),
+        pool.compare({
+          basePath: png("base.png"),
+          headPath: png("changed-tiny.png"),
+          maskPath: join(dir, "mask4.png"),
+          width: 8,
+          height: 8,
+        }),
+      ]);
+      expect(changed).toMatchObject({ status: "changed", diffPixels: 1, maskWritten: true });
+      expect(changed.diffRatio).toBeCloseTo(1 / 64, 10);
+      expect(existsSync(join(dir, "mask1.png"))).toBe(true);
+      expect(layout).toMatchObject({ status: "layout-changed", maskWritten: false });
+      expect(identical).toMatchObject({ status: "unchanged", diffPixels: 0, maskWritten: false });
+      expect(existsSync(join(dir, "mask3.png"))).toBe(false);
+      expect(changedAgain).toMatchObject({ status: "changed", diffPixels: 1, maskWritten: true });
+    } finally {
+      pool.stop();
+    }
+  });
+
+  it("falls back to one-shot runOdiff when a binary does not support --server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xcsim-odiff-fallback-"));
+    temps.push(dir);
+    const fakeBin = join(dir, "fake-odiff.sh");
+    writeFileSync(
+      fakeBin,
+      `#!/bin/sh
+if [ "$1" = "--server" ]; then
+  exit 2
+fi
+echo "1;1.56"
+exit 22
+`,
+      "utf8",
+    );
+    chmodSync(fakeBin, 0o755);
+    const pool = new OdiffPool(fakeBin, 2);
+    try {
+      const output = await pool.compare({
+        basePath: png("base.png"),
+        headPath: png("changed-tiny.png"),
+        maskPath: join(dir, "mask.png"),
+        width: 8,
+        height: 8,
+      });
+      expect(output).toMatchObject({ status: "changed", diffPixels: 1, maskWritten: true });
+      expect(output.diffRatio).toBeCloseTo(1 / 64, 10);
+    } finally {
+      pool.stop();
+    }
+  });
+});
+
+describe("batched frame queries", () => {
+  it("matches single-identity changeFrequency and respects window across multiple looks", () => {
+    const { db } = scratch();
+    const statuses: Record<string, Array<"unchanged" | "changed" | "layout-changed">> = {
+      "preview:A.png": ["changed", "unchanged", "layout-changed", "changed", "unchanged", "changed"],
+      "preview:B.png": ["unchanged", "unchanged", "changed", "unchanged", "unchanged", "unchanged"],
+    };
+    for (let i = 0; i < 6; i += 1) {
+      const lookId = `lk_${i}`;
+      seedLook(db, lookId, 1000 + i * 10);
+      insertVerdicts(
+        db,
+        Object.entries(statuses).map(([identity, list]) => ({
+          lookId,
+          baseLookId: i === 0 ? null : `lk_${i - 1}`,
+          identity,
+          status: list[i]!,
+          diffRatio: list[i] === "changed" ? 0.1 : null,
+          diffPixels: list[i] === "changed" ? 5 : null,
+          maskRelPath: null,
+          error: null,
+        })),
+      );
+    }
+
+    const batch = changeFrequenciesBatch(
+      db,
+      "scope",
+      ["preview:A.png", "preview:B.png", "preview:Missing.png"],
+      4,
+    );
+    expect(batch.get("preview:A.png")).toEqual(changeFrequency(db, "scope", "preview:A.png", 4));
+    expect(batch.get("preview:B.png")).toEqual(changeFrequency(db, "scope", "preview:B.png", 4));
+    expect(batch.get("preview:A.png")).toEqual({ changedRuns: 3, totalRuns: 4 });
+    expect(batch.get("preview:B.png")).toEqual({ changedRuns: 1, totalRuns: 4 });
+    expect(batch.has("preview:Missing.png")).toBe(false);
+    db.close();
+  });
+
+  it("loads identityHistory with full look metadata and verdicts in one query", async () => {
+    const { db, store } = scratch();
+    seedLook(db, "lk_1", 10);
+    seedLook(db, "lk_2", 20);
+    await importExport({
+      db,
+      store,
+      lookId: "lk_1",
+      scopeKey: "scope",
+      exportDir: join(FIXTURES, "head"),
+      now: () => 10,
+    });
+    await importExport({
+      db,
+      store,
+      lookId: "lk_2",
+      scopeKey: "scope",
+      exportDir: join(FIXTURES, "head"),
+      now: () => 20,
+    });
+    insertVerdicts(db, [
+      {
+        lookId: "lk_2",
+        baseLookId: "lk_1",
+        identity: "preview:Almanac_Card.swift_Wide.png",
+        status: "changed",
+        diffRatio: 0.05,
+        diffPixels: 3,
+        maskRelPath: null,
+        error: null,
+      },
+    ]);
+
+    const history = identityHistory(db, "scope", "preview:Almanac_Card.swift_Wide.png", 10);
+    expect(history).toHaveLength(2);
+    expect(history[0]?.look.id).toBe("lk_2");
+    expect(history[0]?.look.commitSha).toBe("a1b2c3d4");
+    expect(history[0]?.look.deviceName).toBe("iPhone 17 Pro");
+    expect(history[0]?.verdict).toBe("changed");
+    expect(history[1]?.look.id).toBe("lk_1");
+    expect(history[1]?.verdict).toBeNull();
+    db.close();
   });
 });
 
@@ -692,6 +898,19 @@ describe("failures a green build can hide", () => {
       "z_fresh.xctestrun",
       "A_stale.xctestrun",
     ]);
+  });
+
+  it("ignores temporary per-run .xctestrun copies left behind by crashed runs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xcsim-xctestrun-temp-"));
+    temps.push(dir);
+    const products = join(dir, "Build", "Products");
+    mkdirSync(products, { recursive: true });
+    writeFileSync(join(products, "Real.xctestrun"), "{}");
+    writeFileSync(join(products, `${TEMP_XCTESTRUN_PREFIX}lk_123.xctestrun`), "{}");
+    utimesSync(join(products, `${TEMP_XCTESTRUN_PREFIX}lk_123.xctestrun`), new Date(99_000), new Date(99_000));
+
+    const found = await findXctestrunFiles(dir);
+    expect(found.map((path) => path.split("/").pop())).toEqual(["Real.xctestrun"]);
   });
 
   it("has no .xctestrun to offer when the products directory is missing", async () => {

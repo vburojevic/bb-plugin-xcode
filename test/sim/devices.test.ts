@@ -8,7 +8,10 @@ import {
   parseRuntimeList,
   pickDefaultDevice,
   platformOfRuntime,
+  resolveOrCreateStillsDevice,
+  scaleForDevice,
   SimctlError,
+  STILLS_DEVICE_NAME,
   versionOfRuntime,
 } from "../../src/sim/devices.js";
 import type { RunResult } from "../../src/sim/exec.js";
@@ -296,5 +299,106 @@ describe("the driver", () => {
     );
     const driver = new DeviceDriver({ runner });
     await expect(driver.boot(udid(2))).resolves.toBeUndefined();
+  });
+});
+
+describe("scaleForDevice and dedicated Stills device", () => {
+  it("derives @2x for iPads, Apple TVs, and 2x iPhones, and @3x for modern iPhones", () => {
+    expect(scaleForDevice({ name: "iPad Pro 13-inch (M5)", family: "ipad" })).toBe(2);
+    expect(scaleForDevice({ name: "Apple TV 4K", family: "tv" })).toBe(2);
+    expect(scaleForDevice({ name: "iPhone SE (3rd generation)", family: "iphone" })).toBe(2);
+    expect(scaleForDevice({ name: "iPhone 11", family: "iphone" })).toBe(2);
+    expect(scaleForDevice({ name: "iPhone XR", family: "iphone" })).toBe(2);
+    expect(scaleForDevice({ name: "iPhone 11 Pro", family: "iphone" })).toBe(3);
+    expect(scaleForDevice({ name: "iPhone 17 Pro", family: "iphone" })).toBe(3);
+    expect(
+      scaleForDevice({
+        name: STILLS_DEVICE_NAME,
+        family: "iphone",
+        deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation",
+      }),
+    ).toBe(2);
+  });
+
+  it("reuses an existing bb Stills simulator without calling simctl create", async () => {
+    const devices = parseDeviceList({
+      devices: {
+        [IOS_26_5]: [
+          {
+            udid: udid(10),
+            name: STILLS_DEVICE_NAME,
+            state: "Shutdown",
+            isAvailable: true,
+            deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+          },
+          {
+            udid: udid(11),
+            name: "iPhone 17 Pro",
+            state: "Booted",
+            isAvailable: true,
+            deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+          },
+        ],
+      },
+    });
+    const runner = vi.fn();
+    const driver = new DeviceDriver({ runner });
+    const resolved = await resolveOrCreateStillsDevice(driver, devices);
+    expect(resolved?.udid).toBe(udid(10));
+    expect(resolved?.name).toBe(STILLS_DEVICE_NAME);
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it("creates bb Stills from the default device type and runtime when missing", async () => {
+    const createdUdid = udid(99);
+    const devices = parseDeviceList({
+      devices: {
+        [IOS_26_5]: [
+          {
+            udid: udid(11),
+            name: "iPhone 17 Pro",
+            state: "Booted",
+            isAvailable: true,
+            deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+          },
+        ],
+      },
+    });
+    const runner = vi.fn(
+      async () => ({ code: 0, signal: null, stdout: `${createdUdid}\n`, stderr: "", timedOut: false }) as RunResult,
+    );
+    const driver = new DeviceDriver({ runner });
+    const resolved = await resolveOrCreateStillsDevice(driver, devices);
+    expect(resolved?.udid).toBe(createdUdid);
+    expect(resolved?.name).toBe(STILLS_DEVICE_NAME);
+    expect(resolved?.deviceTypeId).toBe("com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro");
+    expect(runner).toHaveBeenCalledWith(
+      "xcrun",
+      ["simctl", "create", STILLS_DEVICE_NAME, "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", IOS_26_5],
+      expect.any(Object),
+    );
+  });
+
+  it("falls back to pickDefaultDevice when simctl create fails", async () => {
+    const devices = parseDeviceList({
+      devices: {
+        [IOS_26_5]: [
+          {
+            udid: udid(11),
+            name: "iPhone 17 Pro",
+            state: "Booted",
+            isAvailable: true,
+            deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+          },
+        ],
+      },
+    });
+    const runner = vi.fn(
+      async () => ({ code: 1, signal: null, stdout: "", stderr: "disk full", timedOut: false }) as RunResult,
+    );
+    const driver = new DeviceDriver({ runner });
+    const resolved = await resolveOrCreateStillsDevice(driver, devices);
+    expect(resolved?.udid).toBe(udid(11));
+    expect(resolved?.name).toBe("iPhone 17 Pro");
   });
 });

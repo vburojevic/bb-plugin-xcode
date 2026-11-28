@@ -29,6 +29,8 @@ import { run, runJson } from "./exec.js";
 
 /** The two dicts a test target carries. Both are written; see the header. */
 export const ENV_DICTS = ["TestingEnvironmentVariables", "EnvironmentVariables"] as const;
+/** Prefix for per-run temporary `.xctestrun` copies; never picked as Xcode's output. */
+export const TEMP_XCTESTRUN_PREFIX = ".bb-stills-";
 
 export interface XctestrunTarget {
   /** The target's own name, e.g. `AppPreviewTests`. */
@@ -113,7 +115,9 @@ export async function readXctestrun(path: string): Promise<XctestrunPlist> {
 export async function findXctestrunFiles(derivedDataPath: string): Promise<string[]> {
   const products = join(derivedDataPath, "Build", "Products");
   try {
-    const entries = (await readdir(products)).filter((entry) => entry.endsWith(".xctestrun"));
+    const entries = (await readdir(products)).filter(
+      (entry) => entry.endsWith(".xctestrun") && !entry.startsWith(TEMP_XCTESTRUN_PREFIX),
+    );
     const timed = await Promise.all(
       entries.map(async (entry) => {
         const path = join(products, entry);
