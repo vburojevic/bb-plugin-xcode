@@ -16,7 +16,7 @@
  * `safely`, and every fire-and-forget through `detach`.
  */
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 
 import { rpcContract } from "./contract.js";
@@ -24,7 +24,7 @@ import { CHANNEL } from "./channel.js";
 import { prepareConnection } from "./store.js";
 import { dataDirOf, framesRootOf, type Ctx, type ThreadScope } from "./context.js";
 import { FrameStore } from "./framestore.js";
-import { getFrame, getLook, linkThread, listVerdicts, totalBytes } from "./frames.js";
+import { getFrame, getLook, linkThread, listVerdicts, totalBytes, unlinkThread } from "./frames.js";
 import type { Db } from "./store.js";
 import { contentTypeOf } from "./image.js";
 import { FRAME_ID_PATTERN, LOOK_ID_PATTERN } from "./model.js";
@@ -167,9 +167,11 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   // Probed on first use, not at load: the probes cost a few seconds of child
   // processes and nothing needs them until someone opens the doctor. Memoized
   // on the in-flight promise so two panels mounting together share one sweep.
-  // Two above `src/sim/`, so this is the plugin root either way — bundled at
-  // `dist/server.js` or evaluated from source.
-  const preflightDeps = defaultDeps(new URL("../../", import.meta.url).pathname);
+  // Derive the plugin root from `sim-host.mjs` (which always ships at root),
+  // so `serve-sim` and `odiff` resolve from both `dist/server.js` and source,
+  // including install paths containing spaces.
+  const simHost = resolveSimHostPath(import.meta.url);
+  const preflightDeps = defaultDeps(dirname(simHost.path));
   let preflight: Promise<Preflight> | null = null;
   const getPreflight = (): Promise<Preflight> => {
     preflight ??= runPreflight(preflightDeps);
@@ -203,7 +205,6 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   // ---------------------------------------------------------------------------
 
   const driver = new DeviceDriver();
-  const simHost = resolveSimHostPath(import.meta.url);
   log("info", `capture host at ${simHost.path}`);
   const live = new LiveService({
     driver,
@@ -259,7 +260,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   // Scope resolution, cached per thread
   // ---------------------------------------------------------------------------
 
-  const scopeCache = new Map<string, ThreadScope | null>();
+  const MAX_SCOPE_CACHE = 500;
+  const scopeCache = new Map<string, ThreadScope>();
 
   // Registered here rather than beside `settings.get()`, so it closes over
   // caches that already exist: a settings save can arrive at any time, and a
@@ -300,7 +302,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     if (cached !== undefined) return cached;
 
     const resolved = await resolveScopeFor(hints);
-    if (disposed) return resolved;
+    if (disposed || resolved === null) return resolved;
+    if (scopeCache.size >= MAX_SCOPE_CACHE) scopeCache.clear();
     scopeCache.set(cacheKey, resolved);
     return resolved;
   };
@@ -376,6 +379,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       return {
         scope,
         projectId,
+        hostId,
         checkoutElsewhere: describeCheckoutLocation(
           locateCheckout(resolvedHostId, hostId, summaries),
         ),
@@ -544,8 +548,20 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   const rememberThread = (thread: { id: string; projectId: string }): void => {
     lastActiveThread.set(thread.projectId, { threadId: thread.id, at: Date.now() });
   };
+  const forgetThread = (thread: { id: string; projectId?: string }): void => {
+    if (disposed) return;
+    unlinkThread(db, thread.id);
+    for (const key of scopeCache.keys()) {
+      if (key.startsWith(`${thread.id}|`)) scopeCache.delete(key);
+    }
+    for (const [projectId, entry] of lastActiveThread) {
+      if (entry.threadId === thread.id) lastActiveThread.delete(projectId);
+    }
+  };
   bb.events.on("thread.active", ({ thread }) => rememberThread(thread));
   bb.events.on("thread.idle", ({ thread }) => rememberThread(thread));
+  bb.events.on("thread.archived", ({ thread }) => forgetThread(thread));
+  bb.events.on("thread.deleted", ({ thread }) => forgetThread(thread));
 
   const linkRunToThread = (projectId: string, lookId: string): void => {
     const recent = lastActiveThread.get(projectId);
@@ -557,7 +573,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   // Host-owned confirmations are serialized so two destructive prompts cannot
   // race each other in one thread.
-  let hostConfirmationInFlight = false;
+  const confirmationsInFlight = new Set<string>();
 
   const confirmInThread = async (
     threadId: string,
@@ -724,14 +740,13 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
      */
     /** Ask a human, in the composer, before a destructive server action. */
     async confirmAction(hints, consent) {
-      if (hostConfirmationInFlight) return false;
       const threadId = confirmationThread(hints);
-      if (threadId === null) return false;
-      hostConfirmationInFlight = true;
+      if (threadId === null || confirmationsInFlight.has(threadId)) return false;
+      confirmationsInFlight.add(threadId);
       try {
         return await confirmInThread(threadId, consent);
       } finally {
-        hostConfirmationInFlight = false;
+        confirmationsInFlight.delete(threadId);
       }
     },
 
@@ -749,13 +764,13 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       publish("look");
     },
 
-    async writeOnboardingFiles(files) {
-      const scope = await scopeForThread(null);
-      if (scope === null) return [];
+    async writeOnboardingFiles(scope, files) {
       const root = scope.scope.checkoutPath;
+      const hostId = scope.hostId ?? undefined;
       const written: string[] = [];
       for (const file of files) {
         const result = await bb.sdk.files.write({
+          ...(hostId === undefined ? {} : { hostId }),
           path: `${root}/${file.relPath}`,
           rootPath: root,
           content: file.contents,

@@ -17,7 +17,10 @@
  * simulator network endpoint. The main bb panel owns that surface.
  */
 import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
-import { isAbsolute, relative, resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { assertConfinedFsPath } from "../build-security.js";
+import { pathIsUnder } from "../scopes.js";
 import type { Ctx } from "./context.js";
 import { overallState } from "./preflight.js";
 import { SimctlError } from "./devices.js";
@@ -200,10 +203,12 @@ export function forInvocation(ctx: Ctx, cliCtx: CliContext): Ctx {
     // `cwd` is the weakest rung in `resolveScopeFor`, so a thread or project
     // hint still wins when one exists.
     scopeForInvocation: (handlerHints) =>
-      ctx.scopeForInvocation({
-        ...handlerHints,
-        ...(cliCtx.cwd === undefined ? {} : { cwd: cliCtx.cwd }),
-      }),
+      hasInvocationCheckout
+        ? ctx.scopeForInvocation({
+            ...hints,
+            ...handlerHints,
+          })
+        : Promise.resolve(null),
   };
 }
 
@@ -419,15 +424,18 @@ async function shot(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliRe
     const rootPath = scope.scope.checkoutPath;
     const base = cliCtx.cwd ?? rootPath;
     const target = resolve(base, out);
-    const fromRoot = relative(rootPath, target);
-    if (fromRoot === ".." || fromRoot.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(fromRoot)) {
+    if (!pathIsUnder(target, rootPath)) {
       return { exitCode: 1, stderr: "--out must stay inside this thread's checkout.\n" };
+    }
+    if (scope.checkoutElsewhere === null) {
+      const confined = await checkLocalOutputContainment(rootPath, base, out);
+      if (confined !== null) return { exitCode: 1, stderr: `${confined}\n` };
     }
     output = { path: target, rootPath };
     const approved = await ctx.confirmAction(
       {
         threadId: cliCtx.threadId,
-        projectId: cliCtx.projectId,
+        projectId: cliCtx.projectId ?? scope.projectId,
       },
       {
         title: "Write this simulator capture into the checkout?",
@@ -631,23 +639,11 @@ async function onboard(
     return { exitCode: 0, stdout: fit(`${lines.join("\n")}\n`) };
   }
 
-  const approved = await ctx.confirmAction(
-    { threadId: cliCtx.threadId, projectId: cliCtx.projectId },
-    {
-      title: "Write the Stills onboarding files?",
-      facts: [
-        `Checkout: ${plan.searched ?? "the resolved project checkout"}`,
-        ...plan.files.map((file) => `Create: ${file.relPath}`).slice(0, 20),
-        "Writes are create-only and will not replace existing files.",
-      ],
-      confirmLabel: "Write onboarding files",
-    },
-  );
-  if (!approved) {
-    return { exitCode: 1, stderr: "Stills onboarding was not confirmed.\n" };
-  }
-
-  const applied = await handlers.onboardApply(project === null ? {} : { project });
+  const applied = await handlers.onboardApply({
+    ...(project === null ? {} : { project }),
+    threadId: cliCtx.threadId ?? null,
+    projectId: cliCtx.projectId ?? null,
+  });
   if (applied.error !== null) return { exitCode: 1, stderr: `${applied.error}\n` };
   lines.push(
     "",
@@ -735,16 +731,14 @@ async function baseline(
     };
   }
   if (sub === "clear") {
-    const approved = await ctx.confirmAction(
-      { threadId: cliCtx.threadId, projectId: cliCtx.projectId },
-      {
-        title: "Clear this project's preview baseline?",
-        facts: ["Future preview runs will compare against the previous run instead."],
-        confirmLabel: "Clear baseline",
-      },
-    );
-    if (!approved) return { exitCode: 1, stderr: "Clearing the baseline was not confirmed.\n" };
-    await handlers.baselineClear();
+    try {
+      await handlers.baselineClear({
+        threadId: cliCtx.threadId ?? null,
+        projectId: cliCtx.projectId ?? null,
+      });
+    } catch (error) {
+      return { exitCode: 1, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
+    }
     return { exitCode: 0, stdout: "Cleared. Runs now compare against the previous run.\n" };
   }
   if (sub === "set") {
@@ -753,16 +747,16 @@ async function baseline(
     if ((await scopedLook(ctx, lookId)) === null) {
       return { exitCode: 1, stderr: `No run called ${lookId}.\n` };
     }
-    const approved = await ctx.confirmAction(
-      { threadId: cliCtx.threadId, projectId: cliCtx.projectId },
-      {
-        title: "Replace this project's preview baseline?",
-        facts: [`New baseline: ${lookId}`],
-        confirmLabel: "Set baseline",
-      },
-    );
-    if (!approved) return { exitCode: 1, stderr: "Setting the baseline was not confirmed.\n" };
-    const result = await handlers.baselineSet({ lookId });
+    let result;
+    try {
+      result = await handlers.baselineSet({
+        lookId,
+        threadId: cliCtx.threadId ?? null,
+        projectId: cliCtx.projectId ?? null,
+      });
+    } catch (error) {
+      return { exitCode: 1, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
+    }
     if (!result.ok) return { exitCode: 1, stderr: `No run called ${lookId}.\n` };
     return {
       exitCode: 0,
@@ -906,4 +900,45 @@ function demoBannerCommand(ctx: Ctx, argv: string[]): CliResult {
   }
   ctx.setDemo(state);
   return { exitCode: 0, stdout: `Showing the "${state}" banner for five minutes.\n` };
+}
+
+/**
+ * When the checkout lives on this machine, verify symlink ancestors and
+ * dangling targets of `--out` stay inside the real checkout root before
+ * prompting or writing.
+ */
+async function checkLocalOutputContainment(
+  rootPath: string,
+  base: string,
+  out: string,
+): Promise<string | null> {
+  let realRoot: string;
+  try {
+    realRoot = await realpath(rootPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // Unit tests with synthetic paths have no checkout on disk; fail closed on
+    // any real filesystem error such as ELOOP or EACCES.
+    return code === "ENOENT" ? null : "--out could not be verified inside this thread's checkout.";
+  }
+  let realBase: string;
+  try {
+    const confinedBase = await assertConfinedFsPath("--out", base, realRoot, realRoot);
+    realBase = await realpath(confinedBase);
+  } catch (error) {
+    return error instanceof Error
+      ? error.message
+      : "--out could not be verified inside this thread's checkout.";
+  }
+  if (!pathIsUnder(realBase, realRoot)) {
+    return "--out must stay inside this thread's checkout.";
+  }
+  try {
+    await assertConfinedFsPath("--out", out, realRoot, realBase);
+    return null;
+  } catch (error) {
+    return error instanceof Error
+      ? error.message
+      : "--out could not be verified inside this thread's checkout.";
+  }
 }

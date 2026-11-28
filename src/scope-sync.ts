@@ -65,6 +65,7 @@ export interface ScopeSyncDeps {
 export class ScopeSync {
   readonly scopes = new ThreadScopes();
   private readonly resolvedAt = new Map<string, number>();
+  private readonly inFlight = new Map<string, Promise<ThreadScope | null>>();
 
   constructor(private readonly deps: ScopeSyncDeps) {}
 
@@ -93,6 +94,8 @@ export class ScopeSync {
 
   /** Resolve a thread's checkout through bb, honouring the TTLs above. */
   async refresh(threadId: string, active: boolean): Promise<ThreadScope | null> {
+    const existing = this.inFlight.get(threadId);
+    if (existing) return existing;
     const now = this.now();
     const last = this.resolvedAt.get(threadId) ?? 0;
     const known = this.scopes.get(threadId);
@@ -104,6 +107,14 @@ export class ScopeSync {
     if (now - last < (known ? SCOPE_TTL_MS : SCOPE_MISS_TTL_MS)) return known;
     if (this.resolvedAt.size > MAX_TRACKED_THREADS) this.resolvedAt.clear();
     this.resolvedAt.set(threadId, now);
+    const work = this.refreshOnce(threadId, active).finally(() => {
+      this.inFlight.delete(threadId);
+    });
+    this.inFlight.set(threadId, work);
+    return work;
+  }
+
+  private async refreshOnce(threadId: string, active: boolean): Promise<ThreadScope | null> {
     try {
       const thread = await this.deps.getThread(threadId);
       if (this.deps.isDisposed()) return null;
@@ -180,11 +191,16 @@ export class ScopeSync {
     const cached = this.scopes.get(threadId);
     if (cached) return cached;
     const refresh = this.refresh(threadId, false);
-    return await Promise.race([
-      refresh,
-      new Promise<null>((resolve) =>
-        setTimeout(() => resolve(null), SCOPE_BOUNDED_WAIT_MS),
-      ),
-    ]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        refresh,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), SCOPE_BOUNDED_WAIT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 }

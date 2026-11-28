@@ -352,9 +352,12 @@ export function createFakePluginHost(options: FakeHostOptions = {}): { bb: unkno
           if (!RPC_NAME_PATTERN.test(name)) {
             throw new Error(`invalid rpc method name "${name}"`);
           }
+          if (name in rpcSchemas) {
+            throw new Error(`duplicate rpc method "${name}"`);
+          }
         }
-        rpcSchemas = contract;
-        rpcHandlers = handlers;
+        rpcSchemas = { ...rpcSchemas, ...contract };
+        rpcHandlers = { ...rpcHandlers, ...handlers };
       },
     },
 
@@ -463,7 +466,7 @@ export function createFakePluginHost(options: FakeHostOptions = {}): { bb: unkno
       }
     },
     async emitHostWorkerExit(hostId) {
-      for (const handler of [...workerExitHandlers]) await handler({ hostId });
+      for (const handler of workerExitHandlers) await handler({ hostId });
     },
     get registrations() {
       return {

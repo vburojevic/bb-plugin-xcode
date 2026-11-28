@@ -67,6 +67,26 @@ describe("the tracked build execution boundary", () => {
     await expect(
       validateBuildArguments(["/usr/bin/xcodebuild", "-derivedDataPath", "redirect/new", "build"], root, root),
     ).rejects.toThrow(/resolves through/);
+    // Dangling symlinks inside the checkout pointing outside must also fail closed.
+    symlinkSync(join(outside, "escaped.json"), join(root, "dangling.json"));
+    await expect(
+      validateBuildArguments(
+        ["/usr/bin/xcodebuild", "-test-enumeration-output-path", "dangling.json", "test"],
+        root,
+        root,
+      ),
+    ).rejects.toThrow(/resolves through/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-archivePath", "dangling.json", "archive"], root, root),
+    ).rejects.toThrow(/resolves through/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "SYMROOT=dangling.json", "build"], root, root),
+    ).rejects.toThrow(/resolves through/);
+    // `<symlink>/..` must not collapse lexically before symlink resolution.
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-derivedDataPath", "redirect/..", "build"], root, root),
+    ).rejects.toThrow(/resolves through/);
+    await expect(confinedBuildCwd(root, "redirect/..")).rejects.toThrow(/inside this thread's checkout/);
   });
 
   it("rejects host-mutating modes and absolute build-setting escapes", async () => {
@@ -97,6 +117,79 @@ describe("the tracked build execution boundary", () => {
     await expect(
       validateBuildArguments(["/usr/bin/xcodebuild", "SYMROOT=$(HOME)/Products", "build"], root, root),
     ).rejects.toThrow(/deferred variable expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "SYMROOT=$HOME/Products", "build"], root, root),
+    ).rejects.toThrow(/deferred variable expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-derivedDataPath", "~/Derived", "build"], root, root),
+    ).rejects.toThrow(/tilde expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-derivedDataPath", "$HOME/Derived", "build"], root, root),
+    ).rejects.toThrow(/deferred variable expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-IDECustomDerivedDataLocation=/tmp/x", "build"], root, root),
+    ).rejects.toThrow(/IDE defaults overrides/);
+    for (const option of ["-importLocalizations", "-convert-project", "-license"]) {
+      await expect(validateBuildArguments(["/usr/bin/xcodebuild", option], root, root)).rejects.toThrow(
+        /not available/,
+      );
+    }
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-codesizeProfileOutputDir", outside, "build"], root, root),
+    ).rejects.toThrow(/must stay inside/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `@${join(outside, "args.txt")}`, "build"], root, root),
+    ).rejects.toThrow(/must stay inside/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `-only-testing:@${join(outside, "tests.txt")}`, "test"], root, root),
+    ).rejects.toThrow(/must stay inside/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `OTHER_CFLAGS=-I${outside}`, "build"], root, root),
+    ).rejects.toThrow(/build-setting path/);
+    symlinkSync(join(outside, "escaped.profraw"), join(root, "pwn"));
+    for (const flagSetting of [
+      `OTHER_CFLAGS=-iquote${outside}`,
+      `OTHER_CFLAGS=-imacros${join(outside, "secret.h")}`,
+      `OTHER_LDFLAGS=-Wl,-map,${join(outside, "escaped.map")}`,
+      `OTHER_LDFLAGS=-Xlinker -map -Xlinker ${join(outside, "escaped.map")}`,
+      `OTHER_CFLAGS=-fpass-plugin=${join(outside, "evil.dylib")}`,
+      `OTHER_CFLAGS=-fmodules-cache-path=${outside}`,
+      `OTHER_CFLAGS=-fprofile-instr-generate=pwn`,
+      `OTHER_CFLAGS=-fprofile-instr-use=pwn`,
+      `OTHER_CFLAGS=-opwn`,
+      `OTHER_CFLAGS=-MF${join(outside, "out.d")}`,
+      `OTHER_CFLAGS=--config=${join(outside, "evil.cfg")}`,
+      `OTHER_SWIFT_FLAGS=-plugin-path=${outside}`,
+      `OTHER_SWIFT_FLAGS=-load-plugin-executable=${join(outside, "p")}#Mod`,
+      `OTHER_SWIFT_FLAGS=-external-plugin-path App#${join(outside, "evil-server")}`,
+      `OTHER_SWIFT_FLAGS=-external-plugin-path=App#${join(outside, "evil-server")}`,
+      `OTHER_SWIFT_FLAGS=-Xfrontend -load-resolved-plugin -Xfrontend App/lib#${join(outside, "evil")}#Mod`,
+      `OTHER_CFLAGS=-o${join(outside, "out.o")}`,
+    ]) {
+      await expect(
+        validateBuildArguments(["/usr/bin/xcodebuild", flagSetting, "build"], root, root),
+        flagSetting,
+      ).rejects.toThrow(/build-setting path/);
+    }
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `OTHER_SWIFT_FLAGS=-plugin-path ${outside}`, "build"], root, root),
+    ).rejects.toThrow(/build-setting path/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `HEADER_SEARCH_PATHS=App ${outside}`, "build"], root, root),
+    ).rejects.toThrow(/build-setting path/);
+    // Benign compiler flags without escaping paths remain allowed.
+    await expect(
+      validateBuildArguments(
+        [
+          "/usr/bin/xcodebuild",
+          "OTHER_SWIFT_FLAGS=-O -warnings-as-errors -DDEBUG -strict-concurrency=complete",
+          "OTHER_CFLAGS=-iquoteApp -Wl,-arch,arm64",
+          "build",
+        ],
+        root,
+        root,
+      ),
+    ).resolves.toBeUndefined();
   });
 });
 

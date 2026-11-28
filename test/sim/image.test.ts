@@ -42,7 +42,7 @@ describe("JPEG dimensions", () => {
     if (withExif) {
       // An EXIF block before the SOF is exactly what the simulator sends, and
       // it is why the reader walks segments rather than assuming an offset.
-      const payload = new Array(60).fill(0x00);
+      const payload = Array.from<number>({ length: 60 }).fill(0x00);
       parts.push(0xff, 0xe1, ((payload.length + 2) >> 8) & 0xff, (payload.length + 2) & 0xff, ...payload);
     }
     parts.push(

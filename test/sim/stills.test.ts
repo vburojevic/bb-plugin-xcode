@@ -58,7 +58,7 @@ import {
 import type { Look } from "../../src/sim/model.js";
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/export", import.meta.url));
-const ODIFF = fileURLToPath(new URL("../node_modules/odiff-bin/bin/odiff", import.meta.url));
+const ODIFF = fileURLToPath(new URL("../../node_modules/odiff-bin/bin/odiff", import.meta.url));
 
 const temps: string[] = [];
 afterEach(() => {

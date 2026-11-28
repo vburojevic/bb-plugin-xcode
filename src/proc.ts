@@ -396,12 +396,20 @@ export function tokenize(args: string): string[] {
   return tokens;
 }
 
-/** Value of a `-flag value` pair in a token list. */
-function flagValue(tokens: string[], flag: string): string | null {
-  const index = tokens.indexOf(flag);
-  if (index === -1 || index + 1 >= tokens.length) return null;
-  const value = tokens[index + 1]!;
-  return value.startsWith("-") ? null : value;
+/** Value of a `-flag value` or `-flag=value` pair in a token list. */
+function flagValue(tokens: readonly string[], flag: string): string | null {
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token === flag) {
+      const value = tokens[index + 1];
+      return value !== undefined && !value.startsWith("-") ? value : null;
+    }
+    if (token.startsWith(`${flag}=`)) {
+      const value = token.slice(flag.length + 1);
+      return value.length > 0 ? value : null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -409,7 +417,12 @@ function flagValue(tokens: string[], flag: string): string | null {
  * `-destination 'generic/platform=iOS Simulator'` arrives as two tokens;
  * rejoin until the next flag or action verb (`build`, `test`, …), bounded.
  */
-function flagValuePhrase(tokens: string[], flag: string): string | null {
+function flagValuePhrase(tokens: readonly string[], flag: string): string | null {
+  const inline = tokens.find((token) => token.startsWith(`${flag}=`));
+  if (inline !== undefined) {
+    const value = inline.slice(flag.length + 1);
+    return value.length > 0 ? value : null;
+  }
   const index = tokens.indexOf(flag);
   if (index === -1 || index + 1 >= tokens.length) return null;
   const first = tokens[index + 1]!;
@@ -428,6 +441,31 @@ function flagValuePhrase(tokens: string[], flag: string): string | null {
 }
 
 /**
+ * Pull attribution out of an already-split `xcodebuild` argv, preserving
+ * spaces inside flag values (`-scheme`, `-workspace`, `-derivedDataPath`, …).
+ */
+export function parseXcodebuildArgv(argv: readonly string[]): ActivityAttribution {
+  let kind: RunKind = "unknown";
+  for (const token of argv) {
+    const verb = ACTION_VERBS[token];
+    if (verb && actionRank(verb) > actionRank(kind)) kind = verb;
+  }
+
+  const container = flagValue(argv, "-workspace") ?? flagValue(argv, "-project");
+
+  return {
+    kind,
+    scheme: flagValue(argv, "-scheme"),
+    container,
+    configuration: flagValue(argv, "-configuration"),
+    destination: flagValue(argv, "-destination"),
+    derivedDataPath: flagValue(argv, "-derivedDataPath"),
+    resultBundlePath: flagValue(argv, "-resultBundlePath"),
+    cwd: null,
+  };
+}
+
+/**
  * Pull everything we can out of an `xcodebuild` command line.
  *
  * Also handles wrappers (xcodebuildmcp and friends) that embed a JSON blob
@@ -441,24 +479,10 @@ export function parseXcodebuildArgs(args: string): ActivityAttribution {
   // NOT the first seen. `clean build` classified as a clean, which then let
   // the clean phase's own log entry deliver a "passed" verdict while the
   // build was still compiling (observed live on 2026-08-10).
-  let kind: RunKind = "unknown";
-  for (const token of tokens) {
-    const verb = ACTION_VERBS[token];
-    if (verb && actionRank(verb) > actionRank(kind)) kind = verb;
-  }
-
-  const container =
-    flagValue(tokens, "-workspace") ?? flagValue(tokens, "-project");
-
+  const parsed = parseXcodebuildArgv(tokens);
   const attribution: ActivityAttribution = {
-    kind,
-    scheme: flagValue(tokens, "-scheme"),
-    container,
-    configuration: flagValue(tokens, "-configuration"),
+    ...parsed,
     destination: flagValuePhrase(tokens, "-destination"),
-    derivedDataPath: flagValue(tokens, "-derivedDataPath"),
-    resultBundlePath: flagValue(tokens, "-resultBundlePath"),
-    cwd: null,
   };
 
   if (!attribution.scheme || !attribution.container) {

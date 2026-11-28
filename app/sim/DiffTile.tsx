@@ -25,8 +25,14 @@ export interface DiffTileProps {
 
 export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
   const [showingBase, setShowingBase] = useState(false);
+  const [brokenImgUrl, setBrokenImgUrl] = useState<string | null>(null);
+  const [brokenMaskUrl, setBrokenMaskUrl] = useState<string | null>(null);
   const frame = row.frame;
   const ratio = row.diffRatio;
+  const activeSrc =
+    frame === null ? null : ((showingBase ? row.baseUrl : null) ?? frame.thumbUrl ?? frame.url);
+  const imgBroken = activeSrc !== null && brokenImgUrl === activeSrc;
+  const maskBroken = row.maskUrl !== null && brokenMaskUrl === row.maskUrl;
 
   return (
     <figure className="group relative overflow-hidden rounded-md border">
@@ -42,20 +48,24 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
           // and an instant swap under reduced motion.
           onPointerDown={() => setShowingBase(true)}
           onPointerUp={() => setShowingBase(false)}
+          onPointerCancel={() => setShowingBase(false)}
           onPointerLeave={() => setShowingBase(false)}
         >
-          {frame === null ? (
+          {frame === null || activeSrc === null || imgBroken ? (
             <div
               className="bbxs-skeleton w-full"
-              style={{ aspectRatio: "9 / 19.5" }}
+              style={{
+                aspectRatio: frame === null ? "9 / 19.5" : `${frame.width} / ${frame.height}`,
+              }}
               aria-label="This frame is no longer on disk"
             />
           ) : (
             <>
               <img
-                src={(showingBase ? row.baseUrl : null) ?? frame.thumbUrl ?? frame.url}
+                src={activeSrc}
                 alt=""
                 loading="lazy"
+                onError={() => setBrokenImgUrl(activeSrc)}
                 className="bbxs-tile-crossfade block w-full"
                 style={{ aspectRatio: `${frame.width} / ${frame.height}` }}
               />
@@ -63,8 +73,14 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
                   --diff-mask: its default output is the whole comparison image
                   with changed pixels tinted, and overlaying that renders a
                   washed-out second copy of the frame rather than a highlight. */}
-              {row.maskUrl !== null && !showingBase ? (
-                <img src={row.maskUrl} alt="" aria-hidden className="bbxs-mask" />
+              {row.maskUrl !== null && !showingBase && !maskBroken ? (
+                <img
+                  src={row.maskUrl}
+                  alt=""
+                  aria-hidden
+                  onError={() => setBrokenMaskUrl(row.maskUrl)}
+                  className="bbxs-mask"
+                />
               ) : null}
             </>
           )}
@@ -108,12 +124,26 @@ function Side({
   height: number | null;
   label: string;
 }) {
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const broken = url !== null && brokenUrl === url;
   return (
     <div className="min-w-0 flex-1">
-      {url === null ? (
-        <div className="bbxs-skeleton w-full" style={{ aspectRatio: "9 / 19.5" }} aria-hidden />
+      {url === null || broken ? (
+        <div
+          className="bbxs-skeleton w-full"
+          style={{
+            aspectRatio: width && height ? `${width} / ${height}` : "9 / 19.5",
+          }}
+          aria-hidden
+        />
       ) : (
-        <img src={url} alt="" loading="lazy" className="block w-full" />
+        <img
+          src={url}
+          alt=""
+          loading="lazy"
+          onError={() => setBrokenUrl(url)}
+          className="block w-full"
+        />
       )}
       <p className="mt-0.5 text-center font-mono text-[10px] tabular-nums text-muted-foreground">
         {label} {width ?? "?"}×{height ?? "?"}

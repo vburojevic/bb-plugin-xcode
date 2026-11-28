@@ -74,7 +74,7 @@ export function makeWorkspace(prefix = "xcode-host-"): Workspace {
     dataDir,
     fake,
     release: () => writeFileSync(join(checkout, "go"), ""),
-    cleanup: () => rmSync(base, { recursive: true, force: true }),
+    cleanup: () => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
   };
 }
 

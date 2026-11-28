@@ -46,6 +46,7 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
   const valid = LOOK_ID_PATTERN.test(lookId);
   const [summary, setSummary] = useState<LookSummary | null>(null);
   const [failed, setFailed] = useState(false);
+  const [brokenImages, setBrokenImages] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
     if (!valid) return;
@@ -73,8 +74,12 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
     (row) => row.status === "changed" || row.status === "layout-changed",
   );
   // A look whose frames are gone still has its verdicts: pruning removes the
-  // pixels, not the record.
-  const pruned = summary.lookId !== null && summary.rows.every((row) => row.frame === null);
+  // pixels, not the record. Require at least one row so a failed/empty look
+  // with zero rows does not claim it was pruned.
+  const pruned =
+    summary.lookId !== null &&
+    summary.rows.length > 0 &&
+    summary.rows.every((row) => row.frame === null);
 
   return (
     <div className="bbxs-stack-card p-3">
@@ -92,10 +97,13 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
         <div className="mt-2 flex gap-2 overflow-x-auto">
           {changed.slice(0, MAX_TILES).map((row) => (
             <figure key={row.identity} className="w-24 shrink-0">
-              {row.frame === null ? (
+              {row.frame === null || brokenImages.has(row.identity) ? (
                 <div
                   className="bbxs-skeleton w-full"
-                  style={{ aspectRatio: "9 / 19.5" }}
+                  style={{
+                    aspectRatio:
+                      row.frame === null ? "9 / 19.5" : `${row.frame.width} / ${row.frame.height}`,
+                  }}
                   aria-label="This frame is no longer on disk"
                 />
               ) : (
@@ -103,6 +111,9 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
                   src={row.frame.thumbUrl ?? row.frame.url}
                   alt=""
                   loading="lazy"
+                  onError={() =>
+                    setBrokenImages((prev) => new Set([...prev, row.identity]))
+                  }
                   className="w-full rounded border"
                   style={{ aspectRatio: `${row.frame.width} / ${row.frame.height}` }}
                 />

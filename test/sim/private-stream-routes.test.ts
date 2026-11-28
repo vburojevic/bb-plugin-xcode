@@ -241,4 +241,19 @@ describe("the private stream route", () => {
     expect(response.status).toBe(200);
     await response.body?.cancel();
   });
+
+  it("rejects malformed 36-character UDIDs on both presence and stream routes", async () => {
+    const bad = "------------------------------------";
+    const badCtx: PrivateRouteContext = {
+      req: {
+        query: (key) => (key === "udid" ? bad : undefined),
+        raw: { signal: new AbortController().signal },
+      },
+      text: (body, status = 200) => new Response(body, { status }),
+    };
+    const presence = makePresenceRouteHandler(deps({ currentDeviceUdid: () => bad }), new ConnectionLimit(4));
+    const stream = makeStreamRouteHandler(deps({ currentDeviceUdid: () => bad }), new ConnectionLimit(4));
+    expect((await presence(badCtx)).status).toBe(404);
+    expect((await stream(badCtx)).status).toBe(404);
+  });
 });

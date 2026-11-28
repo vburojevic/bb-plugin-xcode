@@ -345,4 +345,70 @@ describe("agent Xcode surfaces fail closed to the invoking thread", () => {
     expect((await cli.dispatch(["shim", "uninstall"], spoofed)).exitCode).toBe(1);
     expect(confirmHostAction).not.toHaveBeenCalled();
   });
+
+  it("refuses stopping a shared Xcode daemon and re-verifies pid identity before signalling", async () => {
+    const store = makeStore();
+    store.insertRun(
+      run("r:daemon", {
+        status: "running",
+        statusRank: RANK.observed,
+        endedAt: null,
+        pid: 7001,
+      }),
+    );
+    store.insertRun(
+      run("r:recycled", {
+        status: "running",
+        statusRank: RANK.observed,
+        endedAt: null,
+        pid: 7002,
+      }),
+    );
+    const collector = {
+      getSimulators: () => [],
+      getLastActivities: () => [
+        { pid: 7001, isDaemon: true, startedAt: NOW },
+        { pid: 7002, isDaemon: false, startedAt: NOW },
+      ],
+    } as unknown as Collector;
+    const confirmHostAction = vi.fn(async () => true);
+    const readIdentity = vi.fn(async () => ({
+      command: "/bin/sleep 60",
+      startedAt: NOW + 60_000,
+    }));
+    const cli = createCli({
+      store,
+      collector,
+      dataDir: "/tmp/xcode-security-test",
+      projectName: (id) => id,
+      phaseFor: () => null,
+      refreshProjectNames: () => undefined,
+      scopeFor: async () => SCOPE,
+      launcher: {} as ReturnType<typeof createLauncher>,
+      machineName: () => null,
+      onShimStateKnown: () => undefined,
+      confirmHostAction,
+      readIdentity,
+    });
+    const ctx = { threadId: SCOPE.threadId, projectId: SCOPE.projectId!, cwd: SCOPE.path };
+
+    const daemonResult = await cli.dispatch(["stop", "r:daemon"], ctx);
+    expect(daemonResult.exitCode).toBe(1);
+    expect(daemonResult.stderr).toContain("shared build service");
+    expect(confirmHostAction).not.toHaveBeenCalled();
+
+    const controller = new AbortController();
+    const recycledResult = await cli.dispatch(["stop", "r:recycled"], {
+      ...ctx,
+      signal: controller.signal,
+    });
+    expect(recycledResult.exitCode).toBe(1);
+    expect(recycledResult.stderr).toContain("no longer the same xcodebuild process");
+    expect(confirmHostAction).toHaveBeenCalledWith(
+      SCOPE.threadId,
+      expect.objectContaining({ title: "Stop this host Xcode build?" }),
+      controller.signal,
+    );
+    expect(readIdentity).toHaveBeenCalledWith(7002);
+  });
 });

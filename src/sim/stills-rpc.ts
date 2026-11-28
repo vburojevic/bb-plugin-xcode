@@ -7,11 +7,12 @@
  * the progress state that explains the wait.
  */
 import { join } from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import type { Ctx } from "./context.js";
+import type { Ctx, ThreadScope } from "./context.js";
 import { deviceKey, previewIdentity, type Look, type VerdictStatus } from "./model.js";
 import {
+  addLookBytes,
   changeFrequency,
   getBaseline,
   getIdentityBaselines,
@@ -20,6 +21,7 @@ import {
   latestLook,
   listFrames,
   listVerdicts,
+  mergeLookMeta,
   previousOkLook,
   setBaseline,
   clearBaseline,
@@ -29,6 +31,7 @@ import {
   identityHistory,
   latestThreadLink,
   dismissThreadLink,
+  updateLook,
 } from "./frames.js";
 import { bannerRows, changedIdentitiesOf } from "./banner.js";
 import { demoBanner } from "./demos.js";
@@ -74,6 +77,28 @@ function emptySummary() {
   };
 }
 
+function cleanScopeHints(hints: {
+  threadId?: string | null;
+  projectId?: string | null;
+}): { threadId?: string; projectId?: string } {
+  return {
+    ...(typeof hints.threadId === "string" && hints.threadId !== "" ? { threadId: hints.threadId } : {}),
+    ...(typeof hints.projectId === "string" && hints.projectId !== "" ? { projectId: hints.projectId } : {}),
+  };
+}
+
+function makeLookFrameLookup(db: Ctx["db"]) {
+  const cache = new Map<string, Map<string, ReturnType<typeof listFrames>[number]>>();
+  return (lookId: string) => {
+    let map = cache.get(lookId);
+    if (map === undefined) {
+      map = new Map(listFrames(db, lookId).map((frame) => [frame.identity, frame]));
+      cache.set(lookId, map);
+    }
+    return map;
+  };
+}
+
 export function makeStillsHandlers(ctx: Ctx) {
   return {
     async stillsRun({
@@ -87,22 +112,21 @@ export function makeStillsHandlers(ctx: Ctx) {
       projectId?: string | null;
     }) {
       try {
-        const hints = {
-          ...(typeof threadId === "string" ? { threadId } : {}),
-          ...(typeof projectId === "string" ? { projectId } : {}),
-        };
-        const scope = await ctx.scopeForInvocation(hints);
+        const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
         if (scope === null) {
           throw new Error("Xcode Simulators could not work out which project this is.");
         }
-        const approved = await ctx.confirmAction(hints, {
-          title: "Run the preview test target on the host?",
-          facts: [
-            `Checkout: ${scope.scope.checkoutPath}`,
-            "Xcode test targets and package/compiler plugins execute code as your host user.",
-          ],
-          confirmLabel: "Render previews",
-        });
+        const approved = await ctx.confirmAction(
+          { threadId, projectId: projectId ?? scope.projectId },
+          {
+            title: "Run the preview test target on the host?",
+            facts: [
+              `Checkout: ${scope.scope.checkoutPath}`,
+              "Xcode test targets and package/compiler plugins execute code as your host user.",
+            ],
+            confirmLabel: "Render previews",
+          },
+        );
         if (!approved) {
           // `false` covers both a person declining and no thread existing to
           // ask; the sentence must not accuse a person who never saw a dialog.
@@ -151,9 +175,42 @@ export function makeStillsHandlers(ctx: Ctx) {
       };
     },
 
-    async stillsAcceptIdentity({ lookId, identity }: { lookId: string; identity: string }) {
+    async stillsAcceptIdentity({
+      lookId,
+      identity,
+      threadId,
+      projectId,
+    }: {
+      lookId: string;
+      identity: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const look = getLook(ctx.db, lookId);
       if (look === null) return { ok: false };
+      const hints = cleanScopeHints({ threadId, projectId });
+      const hasExplicitHint = hints.threadId !== undefined || hints.projectId !== undefined;
+      const scope = await ctx.scopeForInvocation(
+        hasExplicitHint ? hints : { projectId: look.projectId },
+      );
+      if (scope === null || look.scopeKey !== scope.scope.scopeKey) {
+        return { ok: false };
+      }
+      const approved = await ctx.confirmAction(
+        { threadId, projectId: projectId ?? scope.projectId },
+        {
+          title: "Accept this preview as the new baseline?",
+          facts: [
+            `Checkout: ${scope.scope.checkoutPath}`,
+            `Preview: ${identity}`,
+            `From run: ${lookId}`,
+          ],
+          confirmLabel: "Accept preview",
+        },
+      );
+      if (!approved) {
+        throw new Error("Accepting the preview baseline was not confirmed.");
+      }
       // Run-level baselining is all-or-nothing, and the ordinary workflow — you
       // moved the padding on three screens and one real regression rode along —
       // otherwise forces accepting all 148 previews' worth of new truth to
@@ -184,9 +241,36 @@ export function makeStillsHandlers(ctx: Ctx) {
       };
     },
 
-    async baselineSet({ lookId }: { lookId: string }) {
+    async baselineSet({
+      lookId,
+      threadId,
+      projectId,
+    }: {
+      lookId: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const look = getLook(ctx.db, lookId);
       if (look === null) return { ok: false, replaced: null };
+      const hints = cleanScopeHints({ threadId, projectId });
+      const hasExplicitHint = hints.threadId !== undefined || hints.projectId !== undefined;
+      const scope = await ctx.scopeForInvocation(
+        hasExplicitHint ? hints : { projectId: look.projectId },
+      );
+      if (scope === null || look.scopeKey !== scope.scope.scopeKey) {
+        return { ok: false, replaced: null };
+      }
+      const approved = await ctx.confirmAction(
+        { threadId, projectId: projectId ?? scope.projectId },
+        {
+          title: "Replace this project's preview baseline?",
+          facts: [`Checkout: ${scope.scope.checkoutPath}`, `New baseline: ${lookId}`],
+          confirmLabel: "Set baseline",
+        },
+      );
+      if (!approved) {
+        throw new Error("Setting the baseline was not confirmed.");
+      }
       const existing = getBaseline(ctx.db, look.scopeKey, look.deviceKey);
       const replacedLook = existing === null ? null : getLook(ctx.db, existing.lookId);
       setBaseline(ctx.db, look.scopeKey, look.deviceKey, lookId, "user", Date.now());
@@ -198,9 +282,29 @@ export function makeStillsHandlers(ctx: Ctx) {
       return { ok: true, replaced: replacedLook?.commitSha ?? null };
     },
 
-    async baselineClear() {
-      const scope = await ctx.scopeForThread(null);
+    async baselineClear({
+      threadId,
+      projectId,
+    }: {
+      threadId?: string | null;
+      projectId?: string | null;
+    } = {}) {
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       if (scope === null) return { ok: false };
+      const approved = await ctx.confirmAction(
+        { threadId, projectId: projectId ?? scope.projectId },
+        {
+          title: "Clear this project's preview baseline?",
+          facts: [
+            `Checkout: ${scope.scope.checkoutPath}`,
+            "Future preview runs will compare against the previous run instead.",
+          ],
+          confirmLabel: "Clear baseline",
+        },
+      );
+      if (!approved) {
+        throw new Error("Clearing the baseline was not confirmed.");
+      }
       const latest = latestLook(ctx.db, scope.scope.scopeKey, "stills");
       if (latest === null) return { ok: false };
       clearBaseline(ctx.db, scope.scope.scopeKey, latest.deviceKey);
@@ -249,20 +353,66 @@ export function makeStillsHandlers(ctx: Ctx) {
       return { ok: true };
     },
 
-    async onboardPlan({ project, wait }: { project?: string; wait?: boolean }) {
-      return planOnboarding(ctx, project ?? null, wait === true);
+    async onboardPlan({
+      project,
+      wait,
+      threadId,
+      projectId,
+    }: {
+      project?: string;
+      wait?: boolean;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
+      return planOnboardingForScope(ctx, scope, project ?? null, wait === true);
     },
 
-    async onboardApply({ project }: { project?: string }) {
+    async onboardApply({
+      project,
+      threadId,
+      projectId,
+    }: {
+      project?: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
+      if (scope === null) {
+        return {
+          written: [],
+          manualSteps: [],
+          error: "Xcode Simulators could not work out which project this is.",
+        };
+      }
       // Applying is always a foreground act, so it always waits.
-      const plan = await planOnboarding(ctx, project ?? null, true);
+      const plan = await planOnboardingForScope(ctx, scope, project ?? null, true);
       if (plan.conflict !== null) {
         return { written: [], manualSteps: plan.manualSteps, error: plan.conflict };
       }
       if (plan.checkoutElsewhere !== null) {
         return { written: [], manualSteps: plan.manualSteps, error: plan.checkoutElsewhere };
       }
-      const written = await ctx.writeOnboardingFiles(plan.files);
+      const approved = await ctx.confirmAction(
+        { threadId, projectId: projectId ?? scope.projectId },
+        {
+          title: "Write the Stills onboarding files?",
+          facts: [
+            `Checkout: ${scope.scope.checkoutPath}`,
+            ...plan.files.map((file) => `Create: ${file.relPath}`).slice(0, 20),
+            "Writes are create-only and will not replace existing files.",
+          ],
+          confirmLabel: "Write onboarding files",
+        },
+      );
+      if (!approved) {
+        return {
+          written: [],
+          manualSteps: plan.manualSteps,
+          error: "Stills onboarding was not confirmed.",
+        };
+      }
+      const written = await ctx.writeOnboardingFiles(scope, plan.files);
       return { written, manualSteps: plan.manualSteps, error: null };
     },
   };
@@ -282,8 +432,7 @@ export async function summarizeLook(ctx: Ctx, look: Look) {
   const baseline = getBaseline(ctx.db, look.scopeKey, look.deviceKey);
   const baseLookId = verdicts.find((verdict) => verdict.baseLookId !== null)?.baseLookId ?? null;
   const baseLook = baseLookId === null ? null : getLook(ctx.db, baseLookId);
-  const baseFrames = baseLook === null ? [] : listFrames(ctx.db, baseLook.id);
-  const baseByIdentity = new Map(baseFrames.map((frame) => [frame.identity, frame]));
+  const framesOf = makeLookFrameLookup(ctx.db);
 
   const rows: VerdictRow[] = [];
   const identities = new Set([...byIdentity.keys(), ...verdictByIdentity.keys()]);
@@ -318,8 +467,9 @@ export async function summarizeLook(ctx: Ctx, look: Look) {
 
   const withImages = summary.rows.map((row) => {
     const frame = byIdentity.get(row.identity) ?? null;
-    const base = baseByIdentity.get(row.identity) ?? null;
     const verdict = verdictByIdentity.get(row.identity);
+    const targetBaseLookId = verdict?.baseLookId ?? baseLookId;
+    const base = targetBaseLookId === null ? null : (framesOf(targetBaseLookId).get(row.identity) ?? null);
     return {
       ...row,
       frame: frame === null ? null : toFrameDto(ctx.pluginId, frame),
@@ -421,8 +571,12 @@ function factsFor(
 // Onboarding
 // ---------------------------------------------------------------------------
 
-export async function planOnboarding(ctx: Ctx, projectOverride: string | null, wait = false) {
-  const scope = await ctx.scopeForThread(null);
+async function planOnboardingForScope(
+  ctx: Ctx,
+  scope: ThreadScope | null,
+  projectOverride: string | null,
+  wait = false,
+) {
   if (scope === null) {
     return {
       candidates: [],
@@ -539,7 +693,19 @@ export async function runAndCompare(ctx: Ctx, request: RunRequest, signal: Abort
   });
   ctx.publish("look");
 
-  const workDir = await mkdtemp(join(tmpdir(), "xcsim-run-"));
+  let workDir: string;
+  try {
+    workDir = await mkdtemp(join(tmpdir(), "xcsim-run-"));
+  } catch (error) {
+    updateLook(ctx.db, lookId, {
+      status: "failed",
+      endedAt: now(),
+      error: error instanceof Error ? error.message : String(error),
+    });
+    ctx.publish("look");
+    throw error;
+  }
+
   const result = await (async () => {
     try {
       return await runStills({
@@ -575,7 +741,15 @@ export async function runAndCompare(ctx: Ctx, request: RunRequest, signal: Abort
   })();
 
   if (result.frameCount > 0) {
-    await compareAgainstBaseline(ctx, lookId, result.missing, request);
+    try {
+      await compareAgainstBaseline(ctx, lookId, result.missing, request);
+    } catch (error) {
+      ctx.log(
+        "warn",
+        `stills ${lookId}: comparison failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      mergeLookMeta(ctx.db, lookId, { diffed: false, threshold: request.globalThreshold });
+    }
   }
   ctx.publish("look");
   return lookId;
@@ -605,18 +779,12 @@ export async function compareAgainstBaseline(
   const missing = new Set(missingNames.map((name) => previewIdentity(name)));
 
   // Frames from every base a row might resolve to, loaded once.
-  const baseCache = new Map<string, Map<string, ReturnType<typeof listFrames>[number]>>();
-  const framesOf = (id: string) => {
-    let frames = baseCache.get(id);
-    if (frames === undefined) {
-      frames = new Map(listFrames(ctx.db, id).map((frame) => [frame.identity, frame]));
-      baseCache.set(id, frames);
-    }
-    return frames;
-  };
+  const framesOf = makeLookFrameLookup(ctx.db);
 
   const verdicts = [];
   const identities = new Set([...headFrames.map((frame) => frame.identity), ...missing]);
+  let undiffed = false;
+  let maskBytes = 0;
 
   for (const identity of identities) {
     const head = headFrames.find((frame) => frame.identity === identity) ?? null;
@@ -657,7 +825,9 @@ export async function compareAgainstBaseline(
     }
 
     if (request.odiffPath === null || head === null || base === null || baseFor === null) {
-      // Rendered but not compared. The verdict sentence says so.
+      // Rendered but not compared. Persist `diffed: false` so the verdict
+      // sentence says so rather than claiming everything looks the same.
+      if (request.odiffPath === null) undiffed = true;
       verdicts.push({
         lookId,
         baseLookId: baseFor,
@@ -698,6 +868,14 @@ export async function compareAgainstBaseline(
       height: head.height,
     });
     const status = applyThreshold(output, head.diffThreshold, request.globalThreshold);
+    const keepMask = status === "changed" && output.maskWritten;
+    if (keepMask) {
+      maskBytes += await stat(maskPath)
+        .then((info) => info.size)
+        .catch(() => 0);
+    } else if (output.maskWritten) {
+      await rm(maskPath, { force: true }).catch(() => undefined);
+    }
     verdicts.push({
       lookId,
       baseLookId: baseFor,
@@ -705,7 +883,7 @@ export async function compareAgainstBaseline(
       status,
       diffRatio: output.diffRatio,
       diffPixels: output.diffPixels,
-      maskRelPath: status === "changed" && output.maskWritten ? maskRelPath : null,
+      maskRelPath: keepMask ? maskRelPath : null,
       error: output.error,
     });
   }
@@ -730,6 +908,8 @@ export async function compareAgainstBaseline(
   }
 
   insertVerdicts(ctx.db, verdicts);
+  mergeLookMeta(ctx.db, lookId, { diffed: !undiffed, threshold: request.globalThreshold });
+  if (maskBytes > 0) addLookBytes(ctx.db, lookId, maskBytes);
 }
 
 export { deviceKey };

@@ -37,6 +37,48 @@ const INSTRUMENTED_ACTIONS = [
   "test-without-building",
 ];
 
+/** Flags that take a following argument token which must not be misread as an action verb. */
+const VALUE_FLAGS = [
+  "-scheme",
+  "-project",
+  "-workspace",
+  "-configuration",
+  "-destination",
+  "-sdk",
+  "-arch",
+  "-target",
+  "-xcconfig",
+  "-derivedDataPath",
+  "-archivePath",
+  "-exportOptionsPlist",
+  "-exportPath",
+  "-xctestrun",
+  "-testPlan",
+  "-clonedSourcePackagesDirPath",
+  "-packageCachePath",
+  "-jobs",
+  "-toolchain",
+  "-destination-timeout",
+  "-only-testing",
+  "-skip-testing",
+];
+
+/** Query, help, and export flags that must always pass through untouched. */
+const PASSTHROUGH_FLAGS = [
+  "-version",
+  "-list",
+  "-showBuildSettings",
+  "-showsdks",
+  "-showdestinations",
+  "-exportArchive",
+  "-exportNotarizedApp",
+  "-help",
+  "-usage",
+];
+
+/** Unfinalized shim bundles younger than this may belong to a running build. */
+const UNFINALIZED_BUNDLE_GRACE_MS = 24 * 3_600_000;
+
 export interface ShimPaths {
   /** Directory to prepend to PATH. */
   binDir: string;
@@ -75,17 +117,23 @@ BUNDLES=${shellQuote(bundleDir)}
 
 [ -x "$REAL" ] || { echo "bb xcode shim: $REAL missing" >&2; exit 127; }
 
-# Already instrumented by the caller — do not add a second bundle.
+# Already instrumented or a query/export invocation — pass through unchanged.
 for arg in "$@"; do
   case "$arg" in
-    -resultBundlePath) exec "$REAL" "$@" ;;
+    -resultBundlePath|-resultBundlePath=*|${PASSTHROUGH_FLAGS.join("|")}) exec "$REAL" "$@" ;;
   esac
 done
 
-# Only instrument real build actions.
+# Only instrument real build actions, skipping values of flags like \`-scheme test\`.
 instrument=0
+skip_next=0
 for arg in "$@"; do
+  if [ "$skip_next" = 1 ]; then
+    skip_next=0
+    continue
+  fi
   case "$arg" in
+    ${VALUE_FLAGS.join("|")}) skip_next=1 ;;
 ${INSTRUMENTED_ACTIONS.map((action) => `    ${action}) instrument=1 ;;`).join("\n")}
   esac
 done
@@ -211,6 +259,7 @@ export async function pruneShimBundles(
   dataDir: string,
   retention: BundleRetention,
   now: number,
+  activeBundles?: ReadonlySet<string>,
 ): Promise<BundlePruneResult> {
   const result: BundlePruneResult = {
     removed: 0,
@@ -223,6 +272,17 @@ export async function pruneShimBundles(
     try {
       const info = await stat(bundle);
       const size = await treeSize(bundle);
+      if (activeBundles?.has(bundle)) {
+        result.bytesRetained += size;
+        continue;
+      }
+      const finalized = await stat(join(bundle, "Info.plist"))
+        .then((plist) => plist.isFile())
+        .catch(() => false);
+      if (!finalized && now - info.mtimeMs < UNFINALIZED_BUNDLE_GRACE_MS) {
+        result.bytesRetained += size;
+        continue;
+      }
       if (now - info.mtimeMs > retention.maxAgeMs) {
         await rm(bundle, { recursive: true, force: true });
         result.removed += 1;
@@ -237,7 +297,7 @@ export async function pruneShimBundles(
 
   // Oldest first, so the budget evicts the least useful bundles.
   surviving.sort((a, b) => a.mtimeMs - b.mtimeMs);
-  let held = surviving.reduce((sum, entry) => sum + entry.size, 0);
+  let held = result.bytesRetained + surviving.reduce((sum, entry) => sum + entry.size, 0);
   for (const entry of surviving) {
     if (held <= retention.maxTotalBytes) break;
     try {

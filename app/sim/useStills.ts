@@ -175,29 +175,38 @@ export function useStills(lookId?: string) {
   const setBaseline = useCallback(async () => {
     const current = snapshot.summary?.lookId;
     if (current == null) return;
-    await client.call("baselineSet", { lookId: current });
+    const result = (await client.call("baselineSet", { lookId: current, threadId, projectId })) as {
+      ok: boolean;
+    };
+    if (!result.ok) throw new Error("Could not set that run as the baseline.");
     refresh();
-  }, [client]);
+  }, [client, projectId, threadId]);
 
   const acceptIdentity = useCallback(
     async (identity: string) => {
       const current = snapshot.summary?.lookId;
       if (current == null) return;
-      await client.call("stillsAcceptIdentity", { lookId: current, identity });
+      const result = (await client.call("stillsAcceptIdentity", {
+        lookId: current,
+        identity,
+        threadId,
+        projectId,
+      })) as { ok: boolean };
+      if (!result.ok) throw new Error("Could not accept that preview as the baseline.");
       refresh();
     },
-    [client],
+    [client, projectId, threadId],
   );
 
   const applyOnboarding = useCallback(async () => {
-    const result = (await client.call("onboardApply", {})) as {
+    const result = (await client.call("onboardApply", { threadId, projectId })) as {
       written: string[];
       error: string | null;
     };
     if (result.error !== null) throw new Error(result.error);
     refresh();
     return result;
-  }, [client]);
+  }, [client, projectId, threadId]);
 
   return useMemo(
     () => ({ ...value, run, setBaseline, acceptIdentity, applyOnboarding, refresh: () => refresh(lookId) }),

@@ -16,10 +16,8 @@ import {
   formatLocation,
   kindLabel,
   phaseLabel,
-  runStatusLabel,
-  runTitle,
 } from "./format";
-import { isLive, statusClass, type ChatStatus, type RunDto } from "./status-types";
+import { isLive, type ChatStatus, type RunDto } from "./status-types";
 import { WorkerSwarm } from "./WorkerSwarm";
 
 
@@ -28,14 +26,12 @@ export function RunDetail({
   findings,
   failedTests,
   recordedSnapshots = 0,
-  active,
 }: {
   run: RunDto;
   findings: ChatStatus["findings"];
   failedTests: ChatStatus["failedTests"];
   /** Baselines written in record mode — an outcome, not a failure. */
   recordedSnapshots?: number;
-  active?: RunDto[];
 }) {
   const live = isLive(run);
   const problems = findings.length > 0 || failedTests.length > 0;
@@ -127,6 +123,8 @@ export function RunDetail({
 
       {run.errorCount > 0 ||
       run.warningCount > 0 ||
+      run.analyzerCount > 0 ||
+      (run.testSkipped ?? 0) > 0 ||
       recordedSnapshots > 0 ||
       testsBadge ? (
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -209,31 +207,6 @@ export function RunDetail({
               </li>
             ))}
           </ul>
-        </>
-      ) : null}
-
-      {active && active.length > 0 ? (
-        <>
-          <Separator className="my-1.5" />
-          <div className="flex flex-col gap-0.5">
-            {active.map((entry) => (
-              <div
-                key={entry.id}
-                className={cn(
-                  "flex items-center gap-2 text-[11px] text-muted-foreground",
-                  statusClass(entry.status),
-                )}
-              >
-                <span className="bbx-text shrink-0">{runStatusLabel(entry)}</span>
-                <span className="truncate">
-                  {runTitle(entry)} · {kindLabel(entry.kind)}
-                </span>
-                <span className="ml-auto shrink-0 tabular-nums">
-                  {formatDuration(Date.now() - entry.startedAt)}
-                </span>
-              </div>
-            ))}
-          </div>
         </>
       ) : null}
     </div>

@@ -311,7 +311,7 @@ describe("the allow list", () => {
     );
     const outcome = await Promise.race([
       request,
-      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 100)),
+      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 1_000)),
     ]);
     controller.abort();
     await request;
@@ -620,5 +620,22 @@ describe("the stream capability", () => {
     expect(isStreamRoute(`/helper/${UDID}/stream.mjpeg/../ws`)).toBe(false);
     expect(isStreamRoute(`/helper/${UDID}/streamXmjpeg`)).toBe(false);
     expect(isStreamRoute("/exec")).toBe(false);
+  });
+
+  it("does not mutate caller header objects when scrubbing JSON responses", async () => {
+    const sharedHeaders = {
+      "Content-Type": "application/json",
+      "Content-Length": "42",
+    };
+    const harness = await start(SECRET, null, (res) => {
+      res.writeHead(200, sharedHeaders);
+      res.end('{"execToken":"secret"}');
+    });
+    const response = await fetch(`${harness.base}/helper/${UDID}/health`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"execToken":"[redacted]"}');
+    expect(sharedHeaders["Content-Length"]).toBe("42");
   });
 });

@@ -37,7 +37,7 @@ const dirs: string[] = [];
 const harnesses: Array<{ experimental_dispose(): Promise<void> }> = [];
 afterEach(async () => {
   for (const harness of harnesses.splice(0)) await harness.experimental_dispose();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 function workspace() {
@@ -364,6 +364,85 @@ describe("prune", () => {
     expect(existsSync(join(ws.dataDir, "builds", running.buildId))).toBe(true);
     writeFileSync(join(ws.checkout, "go"), "");
     await until(() => exitedSignal(harness, running.buildId));
+  });
+
+  it("does not leak build slots when pruning unrecorded launching directories", async () => {
+    const ws = workspace();
+    const harness = harnessFor(ws);
+    // Warm up adoption once before creating unrecorded launch intents.
+    await harness.experimental_call("buildStates", { buildIds: [] });
+
+    for (let i = 0; i < 4; i += 1) {
+      const buildId = `launch-${i}-0123456789`;
+      const dir = join(ws.dataDir, "builds", buildId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, "launch.json"),
+        JSON.stringify({
+          version: 1,
+          buildId,
+          marker: `bb-xcode-build:${buildId}`,
+          root: ws.checkout,
+          workingDir: ws.checkout,
+          argv: ["/usr/bin/xcodebuild", "build"],
+          bundlePath: join(dir, "result.xcresult"),
+          streamPath: join(dir, "stream.ndjson"),
+          exitPath: join(dir, "exit"),
+          pidPath: join(dir, "xcodebuild.pid"),
+          stderrPath: join(dir, "stderr.log"),
+          wrapperPidPath: join(dir, "wrapper.pid"),
+          readyPath: join(dir, "ready"),
+          unlaunchedPath: join(dir, "unlaunched"),
+          requestedAt: Date.now(),
+        }),
+      );
+    }
+
+    await harness.experimental_call("prune", { maxAgeMs: 2 * 86_400_000, maxTotalBytes: 5 * 1024 ** 3 });
+    const started = await start(harness, ws.checkout, "pass");
+    expect(started.buildId).toBeTruthy();
+    await until(() => exitedSignal(harness, started.buildId));
+  });
+
+  it("flushes a final non-newline-terminated NDJSON event on settlement", async () => {
+    const ws = workspace();
+    const harness = harnessFor(ws);
+    const buildId = "eof-0123456789ab";
+    const dir = join(ws.dataDir, "builds", buildId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "record.json"),
+      JSON.stringify({
+        version: 1,
+        buildId,
+        marker: `bb-xcode-build:${buildId}`,
+        pid: 999_999,
+        startedAt: Date.now() - 10_000,
+        root: ws.checkout,
+        workingDir: ws.checkout,
+        argv: ["/usr/bin/xcodebuild", "build"],
+        bundlePath: join(dir, "result.xcresult"),
+        streamPath: join(dir, "stream.ndjson"),
+        exitPath: join(dir, "exit"),
+        pidPath: join(dir, "xcodebuild.pid"),
+        stderrPath: join(dir, "stderr.log"),
+        wrapperPidPath: join(dir, "wrapper.pid"),
+        readyPath: join(dir, "ready"),
+        unlaunchedPath: join(dir, "unlaunched"),
+        requestedAt: Date.now() - 10_000,
+      }),
+    );
+    writeFileSync(join(dir, "exit"), "65\n");
+    writeFileSync(
+      join(dir, "stream.ndjson"),
+      JSON.stringify({ name: "logSectionCreated", structuredPayload: { section: { title: "Final step" } } }),
+    );
+
+    const { states } = await harness.experimental_call("buildStates", { buildIds: [buildId] });
+    const [state] = states;
+    expect(state?.status).toBe("exited");
+    expect(state?.progress.opened).toBe(1);
+    expect(state?.progress.section).toBe("Final step");
   });
 });
 

@@ -180,19 +180,26 @@ export function startSimHost(deps: SpawnDeps, events: SimHostEvents): Promise<Si
         PATH: SIM_HOST_SYSTEM_PATH,
         TMPDIR: scratch,
         ELECTRON_RUN_AS_NODE: "1",
-        XCSIM_SECRET: secret,
-        XCSIM_STREAM_KEY: streamToken,
         // 0 asks the child to bind an ephemeral port and tell us which. We own
         // the port; there is nothing to discover from serve-sim's state files.
         XCSIM_PORT: "0",
       },
-      // stdin is a parent-liveness pipe. An abrupt parent death closes it, and
-      // the child exits instead of leaving a privileged loopback server orphaned.
+      // stdin carries the per-boot credentials as its first JSON line (never
+      // in env, where same-user `ps eww` can read them), then stays open as a
+      // parent-liveness pipe. An abrupt parent death closes it, and the child
+      // exits instead of leaving a privileged loopback server orphaned.
       stdio: ["pipe", "pipe", "pipe"],
     });
   } catch (error) {
     cleanupScratch();
     return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+  }
+
+  child.stdin?.on("error", () => {});
+  try {
+    child.stdin?.write(`${JSON.stringify({ secret, streamToken })}\n`);
+  } catch {
+    // Handled by child exit / handshake timeout below.
   }
 
   let settled = false;

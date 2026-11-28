@@ -7,6 +7,7 @@
  * without changing the label, and a look per session loses the per-capture
  * commit and time that make the Frames strip readable.
  */
+import { stat } from "node:fs/promises";
 import { captureIdentity, captureSlug, deviceKey, newFrameId, newLookId } from "./model.js";
 import { hashContent, insertFrame, insertLook, updateLook } from "./frames.js";
 import { dimensions, downscale, THUMB_LONG_EDGE } from "./image.js";
@@ -98,41 +99,56 @@ export async function capture(input: CaptureInput): Promise<CaptureResult> {
     meta: foreground.bundleId === null ? {} : { foregroundBundleId: foreground.bundleId },
   });
 
-  await input.store.ensureLookDir(input.scopeKey, lookId);
-  const written = await input.store.write({ scopeKey: input.scopeKey, lookId, relPath }, bytes);
+  let written: number;
+  try {
+    await input.store.ensureLookDir(input.scopeKey, lookId);
+    written = await input.store.write({ scopeKey: input.scopeKey, lookId, relPath }, bytes);
 
-  // A missing thumbnail degrades the strip to full-size images — slow but
-  // correct — so it is never allowed to fail the capture.
-  const framePath = `${input.store.root}/${input.scopeKey}/${lookId}/${relPath}`;
-  const thumbPath = `${input.store.root}/${input.scopeKey}/${lookId}/${thumbRelPath}`;
-  const madeThumb = await downscale(framePath, thumbPath, THUMB_LONG_EDGE);
+    // A missing thumbnail degrades the strip to full-size images — slow but
+    // correct — so it is never allowed to fail the capture.
+    const framePath = `${input.store.root}/${input.scopeKey}/${lookId}/${relPath}`;
+    const thumbPath = `${input.store.root}/${input.scopeKey}/${lookId}/${thumbRelPath}`;
+    const madeThumb = await downscale(framePath, thumbPath, THUMB_LONG_EDGE);
+    const thumbBytes = madeThumb
+      ? await stat(thumbPath)
+          .then((info) => info.size)
+          .catch(() => 0)
+      : 0;
 
-  insertFrame(input.db, {
-    id: frameId,
-    lookId,
-    identity,
-    source: "capture",
-    displayName: input.label ?? "Capture",
-    groupName: "",
-    relPath,
-    thumbRelPath: madeThumb ? thumbRelPath : null,
-    width: size.width,
-    height: size.height,
-    contentHash: hashContent(bytes),
-    bytes: written,
-    diffThreshold: null,
-    sidecarJson: null,
-    foregroundBundleId: foreground.bundleId,
-    capturedAt: at,
-  });
+    insertFrame(input.db, {
+      id: frameId,
+      lookId,
+      identity,
+      source: "capture",
+      displayName: input.label ?? "Capture",
+      groupName: "",
+      relPath,
+      thumbRelPath: madeThumb ? thumbRelPath : null,
+      width: size.width,
+      height: size.height,
+      contentHash: hashContent(bytes),
+      bytes: written,
+      diffThreshold: null,
+      sidecarJson: null,
+      foregroundBundleId: foreground.bundleId,
+      capturedAt: at,
+    });
 
-  updateLook(input.db, lookId, {
-    status: "ok",
-    endedAt: input.now(),
-    frameCount: 1,
-    bytesTotal: written,
-    manifestRan: false,
-  });
+    updateLook(input.db, lookId, {
+      status: "ok",
+      endedAt: input.now(),
+      frameCount: 1,
+      bytesTotal: written + thumbBytes,
+      manifestRan: false,
+    });
+  } catch (error) {
+    updateLook(input.db, lookId, {
+      status: "failed",
+      endedAt: input.now(),
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
 
   return {
     lookId,

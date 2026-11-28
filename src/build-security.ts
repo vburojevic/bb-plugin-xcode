@@ -1,6 +1,6 @@
 /** Security checks shared by the agent tool and agent-facing build CLI. */
-import { realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { lstat, readlink, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathIsUnder } from "./scopes";
 
 const PATH_FLAGS = new Set([
@@ -20,6 +20,7 @@ const PATH_FLAGS = new Set([
   "-clonedSourcePackagesDirPath",
   "-packageCachePath",
   "-authenticationKeyPath",
+  "-codesizeProfileOutputDir",
   "-framework",
   "-library",
   "-headers",
@@ -41,12 +42,76 @@ const HOST_MUTATING_OPTIONS = new Set([
   "-deleteComponent",
   "-exportArchive",
   "-exportNotarizedApp",
+  "-importLocalizations",
+  "-convert-project",
+  "-license",
   "-skipPackagePluginValidation",
   "-skipMacroValidation",
   "-skipPackageSignatureValidation",
   "-enablePerformanceTestsDiagnostics",
   "-collect-test-diagnostics",
 ]);
+
+const COMPILER_PATH_FLAGS = new Set([
+  "-I",
+  "-L",
+  "-F",
+  "-o",
+  "-B",
+  "-T",
+  "-MF",
+  "-MT",
+  "-MQ",
+  "-isystem",
+  "-iquote",
+  "-iframework",
+  "-include",
+  "-imacros",
+  "-include-pch",
+  "-sysroot",
+  "--sysroot",
+  "-isysroot",
+  "--config",
+  "-module-cache-path",
+  "-pch-output-dir",
+  "-vfsoverlay",
+  "-ivfsoverlay",
+  "-plugin-path",
+  "-external-plugin-path",
+  "-load-plugin-executable",
+  "-load-plugin-library",
+  "-load-resolved-plugin",
+  "-in-process-plugin-server-path",
+  "-filelist",
+  "-map",
+  "-exported_symbols_list",
+  "-unexported_symbols_list",
+  "-order_file",
+  "-rpath",
+]);
+
+const COMPILER_INLINE_PATH_PREFIXES = [
+  "-iframework",
+  "-isystem",
+  "-isysroot",
+  "-iquote",
+  "-imacros",
+  "-include",
+  "-MF",
+  "-MT",
+  "-MQ",
+  "-I",
+  "-L",
+  "-F",
+  "-B",
+  "-o",
+  "-T",
+] as const;
+
+const PASSTHROUGH_WRAPPER_FLAGS = new Set(["-Xlinker", "-Xcc", "-Xswiftc", "-Xfrontend"]);
+
+const DEFERRED_EXPANSION = /\$[A-Za-z_({]/;
+const MAX_SYMLINK_HOPS = 40;
 
 /**
  * The checks below resolve paths with `node:fs`, so they must run on the
@@ -56,8 +121,24 @@ const HOST_MUTATING_OPTIONS = new Set([
  */
 export async function confinedBuildCwd(root: string, requested?: string): Promise<string> {
   const realRoot = await realpath(root);
-  const candidate = requested === undefined ? realRoot : resolve(realRoot, requested);
-  const realCandidate = await realpath(candidate);
+  if (requested === undefined) {
+    if (!(await stat(realRoot)).isDirectory()) {
+      throw new Error("The build working directory is not a directory.");
+    }
+    return realRoot;
+  }
+  let resolved: string;
+  try {
+    resolved = await assertConfinedFsPath(
+      "The build working directory",
+      requested,
+      realRoot,
+      realRoot,
+    );
+  } catch {
+    throw new Error("The build working directory must stay inside this thread's checkout.");
+  }
+  const realCandidate = await realpath(resolved);
   if (!pathIsUnder(realCandidate, realRoot)) {
     throw new Error("The build working directory must stay inside this thread's checkout.");
   }
@@ -69,8 +150,9 @@ export async function confinedBuildCwd(root: string, requested?: string): Promis
 
 /**
  * Keep every caller-selected xcodebuild input/output path beneath the checkout.
- * The nearest existing ancestor is resolved too, so a symlink cannot turn a
- * lexically in-root output into a host write elsewhere.
+ * Every path segment is resolved through `lstat`/`readlink` without collapsing
+ * `..` across symlinks, so neither dangling symlinks nor `<symlink>/..` can
+ * turn a lexically in-root path into an outside read or write.
  */
 export async function validateBuildArguments(
   argv: readonly string[],
@@ -84,11 +166,31 @@ export async function validateBuildArguments(
   }
   for (let index = 1; index < argv.length; index += 1) {
     const argument = argv[index]!;
+    if (argument.startsWith("-IDE")) {
+      throw new Error("IDE defaults overrides (-IDE*) are not available through the tracked build runner.");
+    }
     const mutatingOption = [...HOST_MUTATING_OPTIONS].find(
       (option) => argument === option || argument.startsWith(`${option}=`),
     );
     if (mutatingOption !== undefined) {
       throw new Error(`${mutatingOption} is not available through the tracked build runner.`);
+    }
+    if (argument.startsWith("@") && argument.length > 1) {
+      await assertConfinedPath("A response file", argument.slice(1), realRoot, realCwd);
+      continue;
+    }
+    const testFilterInline = /^(-(?:only|skip)-testing):@(.+)$/.exec(argument);
+    if (testFilterInline !== null) {
+      await assertConfinedPath(testFilterInline[1]!, testFilterInline[2]!, realRoot, realCwd);
+      continue;
+    }
+    if (argument === "-only-testing" || argument === "-skip-testing") {
+      const next = argv[index + 1];
+      if (next !== undefined && next.startsWith("@") && next.length > 1) {
+        index += 1;
+        await assertConfinedPath(argument, next.slice(1), realRoot, realCwd);
+      }
+      continue;
     }
     const inlineFlag = [...PATH_FLAGS].find((flag) => argument.startsWith(`${flag}=`));
     const flag = PATH_FLAGS.has(argument) ? argument : inlineFlag;
@@ -100,41 +202,269 @@ export async function validateBuildArguments(
     if (inlineFlag === undefined) index += 1;
     if (value === "-" && flag === "-test-enumeration-output-path") continue;
     if (value.startsWith("-")) throw new Error(`${flag} requires a path.`);
-    if (/\$\(|\$\{/.test(value)) {
-      throw new Error(`${flag} may not contain deferred variable expansion.`);
-    }
-    const target = resolve(realCwd, value);
-    if (!pathIsUnder(target, realRoot)) {
-      throw new Error(`${flag} must stay inside this thread's checkout.`);
-    }
-    const existing = await nearestExisting(target);
-    const realExisting = await realpath(existing);
-    if (!pathIsUnder(realExisting, realRoot)) {
-      throw new Error(`${flag} resolves through a path outside this thread's checkout.`);
-    }
+    await assertConfinedPath(flag, value, realRoot, realCwd);
   }
 
   // Build settings can redirect products without using a named path flag.
   // Resolve relative values too: `SYMROOT=../../outside` is the same escape as
   // an absolute path once xcodebuild interprets it from cwd. Xcode variables
-  // are refused in path-looking values because their expansion happens later,
-  // outside this validator's view.
+  // and tilde prefixes are refused in path-looking values because their
+  // expansion happens later, outside this validator's view.
   for (const argument of argv.slice(1)) {
     const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(argument);
     if (assignment === null) continue;
     const name = assignment[1]!;
     const value = assignment[2]!;
+    if (isMultiTokenFlagSetting(name)) {
+      await validateFlagSettingTokens(value, realRoot, realCwd);
+      continue;
+    }
+    if (isMultiTokenPathSetting(name)) {
+      for (const token of splitSettingTokens(value)) {
+        await assertConfinedPath("A build-setting path", token, realRoot, realCwd);
+      }
+      continue;
+    }
     if (!looksLikeBuildPath(name, value)) continue;
-    if (/\$\(|\$\{/.test(value)) {
+    await assertConfinedPath("A build-setting path", value, realRoot, realCwd);
+  }
+}
+
+async function assertConfinedPath(
+  label: string,
+  value: string,
+  realRoot: string,
+  realCwd: string,
+): Promise<void> {
+  if (value.startsWith("~")) {
+    throw new Error(`${label} may not use tilde expansion.`);
+  }
+  if (DEFERRED_EXPANSION.test(value)) {
+    throw new Error(`${label} may not contain deferred variable expansion.`);
+  }
+  await assertConfinedFsPath(label, value, realRoot, realCwd);
+}
+
+/**
+ * Resolve `value` relative to `realBase` one path component at a time using
+ * `lstat`/`readlink` so dangling symlinks and `<symlink>/..` traversals cannot
+ * escape `realRoot`. Returns the resolved path inside `realRoot`.
+ */
+export async function assertConfinedFsPath(
+  label: string,
+  value: string,
+  realRoot: string,
+  realBase: string,
+): Promise<string> {
+  if (value.includes("\0")) {
+    throw new Error(`${label} contains an invalid path character.`);
+  }
+  const hops = { count: 0 };
+  const result = await walkPath(label, value, realBase, realRoot, hops);
+  if (!pathIsUnder(result.path, realRoot)) {
+    throw new Error(
+      result.followedSymlink
+        ? `${label} resolves through a path outside this thread's checkout.`
+        : `${label} must stay inside this thread's checkout.`,
+    );
+  }
+  return result.path;
+}
+
+async function walkPath(
+  label: string,
+  rawValue: string,
+  startDir: string,
+  realRoot: string,
+  hops: { count: number },
+): Promise<{ path: string; missingDepth: number; followedSymlink: boolean }> {
+  let current = isAbsolute(rawValue) ? "/" : startDir;
+  let missingDepth = 0;
+  let followedSymlink = false;
+  const segments = rawValue.split("/");
+
+  for (const segment of segments) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      current = dirname(current);
+      if (missingDepth > 0) missingDepth -= 1;
+      continue;
+    }
+    const next = join(current, segment);
+    if (missingDepth > 0) {
+      current = next;
+      missingDepth += 1;
+      continue;
+    }
+    let info;
+    try {
+      info = await lstat(next);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        current = next;
+        missingDepth = 1;
+        continue;
+      }
+      throw new Error(`${label} could not be verified inside this thread's checkout.`);
+    }
+    if (info.isSymbolicLink()) {
+      hops.count += 1;
+      if (hops.count > MAX_SYMLINK_HOPS) {
+        throw new Error(`${label} resolves through too many symbolic links.`);
+      }
+      const linkTarget = await readlink(next);
+      const target = await walkPath(label, linkTarget, current, realRoot, hops);
+      const insideRoot = pathIsUnder(current, realRoot);
+      // Any symlink living inside the checkout whose resolved target escapes
+      // the checkout is refused immediately, even if trailing `..` segments
+      // would attempt to bounce back inside.
+      if (insideRoot && !pathIsUnder(target.path, realRoot)) {
+        throw new Error(`${label} resolves through a path outside this thread's checkout.`);
+      }
+      current = target.path;
+      missingDepth = target.missingDepth;
+      if (insideRoot || target.followedSymlink) followedSymlink = true;
+      continue;
+    }
+    current = next;
+  }
+
+  return { path: resolve(current), missingDepth, followedSymlink };
+}
+
+function isMultiTokenFlagSetting(name: string): boolean {
+  return name.endsWith("FLAGS");
+}
+
+function isMultiTokenPathSetting(name: string): boolean {
+  return /(?:SEARCH_PATHS|PATHS|FILES|HEADERS)$/.test(name);
+}
+
+function splitSettingTokens(value: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let escape = false;
+  for (const ch of value) {
+    if (escape) {
+      current += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escape = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current !== "") {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (escape) current += "\\";
+  if (current !== "") tokens.push(current);
+  return tokens;
+}
+
+function expandFlagTokens(tokens: readonly string[]): string[] {
+  const expanded: string[] = [];
+  for (const token of tokens) {
+    if (PASSTHROUGH_WRAPPER_FLAGS.has(token)) continue;
+    if (/^-W[lpa],/.test(token)) {
+      const parts = token.slice(4).split(",").filter((part) => part !== "");
+      expanded.push(...parts);
+      continue;
+    }
+    expanded.push(token);
+  }
+  return expanded;
+}
+
+/**
+ * Validate a compiler/linker flag operand, splitting `#`-delimited plugin
+ * specifications (e.g. `-external-plugin-path <dir>#<server>` and
+ * `-load-resolved-plugin <lib>#<server>#<module>`) and leading `@` response
+ * prefixes so every path or bare symlink segment is confined to `realRoot`.
+ */
+async function assertConfinedFlagOperand(
+  raw: string,
+  realRoot: string,
+  realCwd: string,
+): Promise<void> {
+  if (raw === "") return;
+  for (const part of raw.split("#")) {
+    if (part === "") continue;
+    const candidate = part.startsWith("@") && part.length > 1 ? part.slice(1) : part;
+    await assertConfinedPath("A build-setting path", candidate, realRoot, realCwd);
+  }
+}
+
+async function validateFlagSettingTokens(
+  value: string,
+  realRoot: string,
+  realCwd: string,
+): Promise<void> {
+  const tokens = expandFlagTokens(splitSettingTokens(value));
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (DEFERRED_EXPANSION.test(token)) {
       throw new Error("A build-setting path may not contain deferred variable expansion.");
     }
-    const target = resolve(realCwd, value);
-    const existing = await nearestExisting(target);
-    const realExisting = await realpath(existing);
-    const realTarget = resolve(realExisting, relative(existing, target));
-    if (!pathIsUnder(realExisting, realRoot) || !pathIsUnder(realTarget, realRoot)) {
-      throw new Error("A build-setting path resolves outside this thread's checkout.");
+    if (token.startsWith("@") && token.length > 1) {
+      await assertConfinedFlagOperand(token.slice(1), realRoot, realCwd);
+      continue;
     }
+    if (COMPILER_PATH_FLAGS.has(token)) {
+      const next = tokens[index + 1];
+      if (next !== undefined) {
+        index += 1;
+        await assertConfinedFlagOperand(next, realRoot, realCwd);
+      }
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const equals = token.indexOf("=");
+      if (equals !== -1) {
+        const rhs = token.slice(equals + 1);
+        for (const piece of rhs.split("=")) {
+          await assertConfinedFlagOperand(piece, realRoot, realCwd);
+        }
+        continue;
+      }
+      const inlinePrefix = COMPILER_INLINE_PATH_PREFIXES.find(
+        (prefix) => token.startsWith(prefix) && token.length > prefix.length,
+      );
+      if (inlinePrefix !== undefined) {
+        await assertConfinedFlagOperand(token.slice(inlinePrefix.length), realRoot, realCwd);
+        continue;
+      }
+      // Fail closed on any remaining `-flag` token that embeds a path-like or
+      // plugin-delimited substring.
+      if (
+        token.includes("/") ||
+        token.includes("\\") ||
+        token.includes("~") ||
+        token.includes("..") ||
+        token.includes("#")
+      ) {
+        throw new Error("A build-setting path flag may not embed an unverified path.");
+      }
+      continue;
+    }
+    await assertConfinedFlagOperand(token, realRoot, realCwd);
   }
 }
 
@@ -147,19 +477,4 @@ function looksLikeBuildPath(name: string, value: string): boolean {
     value.includes("\\") ||
     /(?:ROOT|DIR|DIRECTORY|PATH|PATHS|FILE|FILES|PLIST|ENTITLEMENTS|HEADER|HEADERS)$/.test(name)
   );
-}
-
-async function nearestExisting(path: string): Promise<string> {
-  let candidate = path;
-  for (;;) {
-    try {
-      await stat(candidate);
-      return candidate;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    const parent = dirname(candidate);
-    if (parent === candidate) throw new Error(`No existing ancestor for ${path}.`);
-    candidate = parent;
-  }
 }

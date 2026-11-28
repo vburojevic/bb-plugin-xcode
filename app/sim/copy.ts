@@ -230,7 +230,7 @@ export function liveVeil(
       return state.crashes >= 2
         ? {
             sentence: "The capture process has crashed twice.",
-            detail: "`bb plugin logs xcode-simulators` has the reason.",
+            detail: "`bb plugin logs xcode` has the reason.",
             tone: "dead",
             actions: [{ label: "Try again", kind: "retry", udid: state.device?.udid }],
             skeleton: false,

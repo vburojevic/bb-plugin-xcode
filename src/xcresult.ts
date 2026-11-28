@@ -48,7 +48,8 @@ export function unixSecondsToMs(value: unknown): number | null {
 /**
  * Parse a duration string that may use a locale decimal separator.
  *
- * Accepts `0,55s`, `0.55s`, `1,234.5s`, `12ms`, `2m`, `1h`. Returns ms.
+ * Accepts `0,55s`, `0.55s`, `1,234.5s`, `12ms`, `2m`, `1h`, and compound forms
+ * like `1m 12s` or `1h 2m 3.5s`. Returns ms.
  */
 export function parseLocaleDuration(raw: unknown): number | null {
   if (typeof raw === "number" && Number.isFinite(raw)) return Math.round(raw * 1000);
@@ -56,22 +57,41 @@ export function parseLocaleDuration(raw: unknown): number | null {
   const text = raw.trim();
   if (!text) return null;
 
-  const match = /^([\d.,]+)\s*(ms|s|m|h)?$/i.exec(text);
-  if (!match) return null;
-  const [, numberText, unit] = match;
+  const single = /^([\d.,]+)\s*(ms|s|m|h)?$/i.exec(text);
+  if (single) {
+    const [, numberText, unit] = single;
+    const value = parseLocaleNumber(numberText!);
+    if (value === null) return null;
+    return Math.round(value * durationUnitMs(unit ?? "s"));
+  }
 
-  const value = parseLocaleNumber(numberText!);
-  if (value === null) return null;
+  const partRe = /([\d.,]+)\s*(ms|s|m|h)/gi;
+  let totalMs = 0;
+  let cursor = 0;
+  let matched = 0;
+  for (const match of text.matchAll(partRe)) {
+    const start = match.index ?? 0;
+    if (text.slice(cursor, start).trim() !== "") return null;
+    const value = parseLocaleNumber(match[1]!);
+    if (value === null) return null;
+    totalMs += value * durationUnitMs(match[2]!);
+    cursor = start + match[0].length;
+    matched += 1;
+  }
+  if (matched === 0 || text.slice(cursor).trim() !== "") return null;
+  return Math.round(totalMs);
+}
 
-  switch ((unit ?? "s").toLowerCase()) {
+function durationUnitMs(unit: string): number {
+  switch (unit.toLowerCase()) {
     case "ms":
-      return Math.round(value);
+      return 1;
     case "m":
-      return Math.round(value * 60_000);
+      return 60_000;
     case "h":
-      return Math.round(value * 3_600_000);
+      return 3_600_000;
     default:
-      return Math.round(value * 1000);
+      return 1000;
   }
 }
 
@@ -222,6 +242,7 @@ export function parseTestSummary(
   const root = asRecord(json);
   if (!root) return null;
 
+  const total = asNumber(root["totalTestCount"]);
   const failed = asNumber(root["failedTests"]);
   const rawResult = asString(root["result"]);
   const status: RunStatus =
@@ -231,7 +252,9 @@ export function parseTestSummary(
         ? "failed"
         : failed > 0
           ? "failed"
-          : "ended";
+          : (rawResult === "Skipped" || rawResult === "Expected Failure") && total > 0
+            ? "passed"
+            : "ended";
 
   const devices = asArray(root["devicesAndConfigurations"]);
   const destination = devices.length ? describeDestination(devices[0]) : null;
@@ -240,7 +263,7 @@ export function parseTestSummary(
     status,
     startedAt: unixSecondsToMs(root["startTime"]),
     endedAt: unixSecondsToMs(root["finishTime"]),
-    total: asNumber(root["totalTestCount"]),
+    total,
     passed: asNumber(root["passedTests"]),
     failed,
     skipped: asNumber(root["skippedTests"]),
@@ -275,6 +298,22 @@ export function parseTestNodes(json: unknown): TestRow[] {
   if (!root) return [];
   const rows: TestRow[] = [];
 
+  const collectFailureMessages = (nodes: readonly unknown[]): string[] => {
+    const messages: string[] = [];
+    const walk = (item: unknown): void => {
+      const childRecord = asRecord(item);
+      if (!childRecord) return;
+      if (asString(childRecord["nodeType"]) === "Failure Message") {
+        const text = asString(childRecord["name"]);
+        if (text) messages.push(text);
+        return;
+      }
+      for (const grandChild of asArray(childRecord["children"])) walk(grandChild);
+    };
+    for (const item of nodes) walk(item);
+    return messages;
+  };
+
   const visit = (
     node: unknown,
     suite: string | null,
@@ -287,26 +326,25 @@ export function parseTestNodes(json: unknown): TestRow[] {
     const children = asArray(record["children"]);
 
     if (nodeType === "Test Case" && name) {
-      const failureMessages = children.flatMap((child) => {
-        const childRecord = asRecord(child);
-        if (!childRecord) return [];
-        if (asString(childRecord["nodeType"]) !== "Failure Message") return [];
-        const text = asString(childRecord["name"]);
-        return text ? [text] : [];
-      });
+      const failureMessages = collectFailureMessages(children);
       rows.push({
         suite,
         name,
         identifier: asString(record["nodeIdentifier"]),
         status: testStatusFrom(asString(record["result"])),
-        durationMs: parseLocaleDuration(record["duration"]),
+        durationMs: parseLocaleDuration(record["durationInSeconds"] ?? record["duration"]),
         failureMessage: failureMessages.length ? failureMessages.join("\n") : null,
         target,
       });
       return;
     }
 
-    const nextSuite = nodeType === "Test Suite" && name ? name : suite;
+    const nextSuite =
+      nodeType === "Test Suite" && name
+        ? suite
+          ? `${suite}/${name}`
+          : name
+        : suite;
     const nextTarget =
       nodeType === "Unit test bundle" || nodeType === "UI test bundle"
         ? name

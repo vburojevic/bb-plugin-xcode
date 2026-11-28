@@ -554,7 +554,7 @@ export class Engine {
     // Hysteresis: only repeated absence moves a run to `finishing`, and the
     // end time is when the process was last SEEN — our detection grace is
     // never billed to the build.
-    for (const [key, entry] of [...this.live]) {
+    for (const [key, entry] of this.live) {
       if (entry.hostId !== hostId || seenKeys.has(key)) continue;
       entry.misses += 1;
       if (entry.misses < MISSES_BEFORE_FINISHING) continue;
@@ -684,6 +684,17 @@ export class Engine {
     run.status = "finishing";
     run.statusRank = RANK.observed;
     run.endedAt ??= Math.min(entry.lastSeenAt, now);
+    // An Xcode.app build-service action with a bundle still being written
+    // should not expire on the very same probe tick under load before the
+    // bundle sweep has had a chance to check it (mirrors `hydrate`).
+    if (
+      run.bundlePath !== null &&
+      isBuildServiceCommand(run.cmdline) &&
+      now - run.startedAt < MAX_ACTION_AGE_MS &&
+      this.producerAlive(run)
+    ) {
+      this.awaiting.set(run.id, now);
+    }
     this.store.updateRun(run);
     this.hooks.log(`run finishing: ${run.id}${why ? ` (${why})` : ""}`);
     return true;
@@ -1247,6 +1258,12 @@ export class Engine {
         target.id,
         classified.map((test) => ({ ...test, runId: target.id })),
       );
+      target.detailed = true;
+    } else if (tests && !build) {
+      target.testTotal = 0;
+      target.testFailed = 0;
+      target.testSkipped = tests.skipped;
+      target.destination ??= tests.destination;
       target.detailed = true;
     }
 

@@ -339,7 +339,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     log: (message) => log.debug(message),
   });
   const collector = new Collector(
-    { store, engine, listProjects, log, dataDir },
+    {
+      store,
+      engine,
+      listProjects,
+      log,
+      dataDir,
+      notBefore: () => Date.now() - current.retentionDays * 86_400_000,
+    },
     current,
   );
   collectorRef = collector;
@@ -625,18 +632,21 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     launcher,
     machineName,
     onShimStateKnown,
-    confirmHostAction: async (threadId, consent) => {
+    confirmHostAction: async (threadId, consent, signal) => {
       try {
-        const result = await bb.ui.requestInput({
-          threadId,
-          rendererId: "server-confirm",
-          title: consent.title,
-          payload: {
-            facts: consent.facts,
-            confirmLabel: consent.confirmLabel,
+        const result = await bb.ui.requestInput(
+          {
+            threadId,
+            rendererId: "server-confirm",
+            title: consent.title,
+            payload: {
+              facts: consent.facts,
+              confirmLabel: consent.confirmLabel,
+            },
+            timeoutMs: 120_000,
           },
-          timeoutMs: 120_000,
-        });
+          signal ? { signal } : undefined,
+        );
         return result.outcome === "submitted" && result.value === true;
       } catch {
         return false;
@@ -868,6 +878,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     if (disposed) return;
     const now = Date.now();
     lastPruneAt = now;
+    const activeBundles = new Set(
+      store
+        .listUnresolved()
+        .map((run) => run.bundlePath)
+        .filter((bundle): bundle is string => bundle !== null),
+    );
     const bundles = await pruneShimBundles(
       dataDir,
       {
@@ -875,6 +891,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         maxTotalBytes: current.bundleBudgetBytes,
       },
       now,
+      activeBundles,
     );
     if (disposed) return;
     const cutoff = now - current.retentionDays * 86_400_000;

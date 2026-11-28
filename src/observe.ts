@@ -40,6 +40,8 @@ const SERVICE_START_SLACK_MS = 60_000;
 const SESSION_START_SLACK_MS = 2_000;
 /** `ps etime` wobble for one process's start between two snapshots. */
 const SAME_START_SLACK_MS = 10_000;
+/** Re-read `.git/HEAD` after this window so branch switches are reflected. */
+const GIT_CACHE_TTL_MS = 15_000;
 
 /**
  * The workspace or project a DerivedData root belongs to.
@@ -54,7 +56,9 @@ const SAME_START_SLACK_MS = 10_000;
  */
 export async function readRootWorkspace(root: string): Promise<string | null> {
   try {
-    const xml = await readTextFileBounded(join(root, "info.plist"), MAX_ROOT_INFO_BYTES);
+    const xml = await readTextFileBounded(join(root, "info.plist"), MAX_ROOT_INFO_BYTES, {
+      noFollow: true,
+    });
     const plist = parsePlist(xml);
     const path = isRecord(plist) ? plist.WorkspacePath : undefined;
     return typeof path === "string" && path.startsWith("/") ? path : null;
@@ -85,9 +89,12 @@ export class ProcessObserver {
   private readonly gitOf: (dir: string) => Promise<GitInfo | null>;
   private readonly workspaceOf: (root: string) => Promise<string | null>;
   private readonly actions: XcodeActionSource;
-  private readonly cwdCache = new Map<number, string | null>();
-  /** Git context per source directory; a checkout's branch rarely changes mid-build. */
-  private readonly gitCache = new Map<string, { branch: string | null; worktree: string | null }>();
+  private readonly cwdCache = new Map<number, string>();
+  /** Git context per source directory, bounded by TTL so branch switches land. */
+  private readonly gitCache = new Map<
+    string,
+    { branch: string | null; worktree: string | null; at: number }
+  >();
   /** A root's workspace never changes: its directory name is a hash of it. */
   private readonly workspaceCache = new Map<string, string | null>();
   /** The build services the last answered snapshot saw; null before one. */
@@ -123,22 +130,28 @@ export class ProcessObserver {
     this.present = buildServices(procs).map((proc) => ({ pid: proc.pid, startedAt: proc.startedAt }));
     // Each build's directory first: it is what says which workspace a
     // terminal build owns, before Xcode.app's service is given an action.
+    const cwdLookedUp = new Set<number>();
     for (const activity of activities) {
       if (signal?.aborted) return null;
+      cwdLookedUp.add(activity.pid);
       activity.cwd = await this.cwdFor(activity.pid);
     }
     await this.addXcodeActions(procs, activities, now);
     for (const activity of activities) {
       if (signal?.aborted) return null;
-      activity.cwd = await this.cwdFor(activity.pid);
+      if (!cwdLookedUp.has(activity.pid)) {
+        cwdLookedUp.add(activity.pid);
+        activity.cwd = await this.cwdFor(activity.pid);
+      }
+      resolveActivityPaths(activity);
       if (activity.container === null) {
         activity.container = await this.workspaceFor(activity);
       }
-      const git = await this.gitContextFor(activity);
+      const git = await this.gitContextFor(activity, now);
       activity.branch = git.branch;
       activity.worktree = git.worktree;
     }
-    for (const pid of [...this.cwdCache.keys()]) {
+    for (const pid of this.cwdCache.keys()) {
       if (!activities.some((activity) => activity.pid === pid)) this.cwdCache.delete(pid);
     }
     return activities;
@@ -153,11 +166,10 @@ export class ProcessObserver {
   }
 
   private async cwdFor(pid: number): Promise<string | null> {
-    let cwd = this.cwdCache.get(pid);
-    if (cwd === undefined) {
-      cwd = await this.cwdOf(pid);
-      this.cwdCache.set(pid, cwd);
-    }
+    const cached = this.cwdCache.get(pid);
+    if (cached !== undefined) return cached;
+    const cwd = await this.cwdOf(pid);
+    if (cwd !== null) this.cwdCache.set(pid, cwd);
     return cwd;
   }
 
@@ -181,7 +193,7 @@ export class ProcessObserver {
     now: number,
   ): Promise<void> {
     const services = buildServices(procs);
-    for (const [pid, claim] of [...this.claims]) {
+    for (const [pid, claim] of this.claims) {
       const service = services.find((entry) => entry.pid === pid);
       if (!service || !sameStart(service.startedAt, claim.startedAt)) this.claims.delete(pid);
     }
@@ -334,9 +346,12 @@ export class ProcessObserver {
   /** Branch/worktree for a build, from its cwd or container directory. */
   private async gitContextFor(
     activity: LiveActivity,
+    now: number,
   ): Promise<{ branch: string | null; worktree: string | null }> {
     const containerDir = activity.container
-      ? activity.container.replace(/\/[^/]+$/, "")
+      ? /\.(?:xcodeproj|xcworkspace)\/?$/i.test(activity.container)
+        ? dirname(activity.container)
+        : activity.container
       : null;
     // Xcode.app's build service runs from `/`, which is in no checkout; the
     // workspace it is building is the better guide.
@@ -344,15 +359,39 @@ export class ProcessObserver {
     if (!dir || !dir.startsWith("/")) return { branch: null, worktree: null };
 
     const cached = this.gitCache.get(dir);
-    if (cached) return cached;
+    if (cached && now - cached.at < GIT_CACHE_TTL_MS) {
+      return { branch: cached.branch, worktree: cached.worktree };
+    }
 
     const info = await this.gitOf(dir);
     const context = info
       ? { branch: info.branch, worktree: info.worktree }
       : { branch: null, worktree: null };
-    this.gitCache.set(dir, context);
-    if (this.gitCache.size > MAX_CACHE_ENTRIES) this.gitCache.clear();
+    if (this.gitCache.size >= MAX_CACHE_ENTRIES) this.gitCache.clear();
+    this.gitCache.set(dir, { ...context, at: now });
     return context;
+  }
+}
+
+/** Resolve relative paths carried on a live activity against its working directory. */
+function resolveActivityPaths(activity: LiveActivity): void {
+  const cwd = activity.cwd !== null && isAbsolute(activity.cwd) ? activity.cwd : null;
+  if (cwd === null) return;
+  if (activity.derivedDataPath !== null && !isAbsolute(activity.derivedDataPath)) {
+    activity.derivedDataPath = resolve(cwd, activity.derivedDataPath);
+  }
+  if (activity.resultBundlePath !== null && !isAbsolute(activity.resultBundlePath)) {
+    activity.resultBundlePath = resolve(cwd, activity.resultBundlePath);
+  }
+  if (activity.container !== null && !isAbsolute(activity.container)) {
+    activity.container = resolve(cwd, activity.container);
+  }
+  if (activity.roots.length > 0) {
+    const resolved = new Set<string>();
+    for (const root of activity.roots) {
+      resolved.add(isAbsolute(root) ? normalize(root) : resolve(cwd, root));
+    }
+    activity.roots = [...resolved];
   }
 }
 

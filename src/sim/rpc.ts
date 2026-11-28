@@ -368,22 +368,25 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
       threadId?: string | null;
       projectId?: string | null;
     }) {
+      const confirmHints = async () => ({
+        threadId,
+        projectId:
+          projectId ??
+          (threadId == null ? (await ctx.scopeForThread(null))?.projectId ?? null : null),
+      });
       if (erase !== undefined) {
         const target = ctx.live.currentDevice();
         if (target === null || target.udid !== erase) {
           throw new Error("Only the simulator currently shown in the panel can be erased.");
         }
-        const approved = await ctx.confirmAction(
-          { threadId, projectId },
-          {
-            title: "Erase this simulator?",
-            facts: [
-              `Every app, login, and setting on ${target.name} (${target.udid}) will be deleted.`,
-              "This cannot be undone, and the simulator shuts down while it happens.",
-            ],
-            confirmLabel: "Erase permanently",
-          },
-        );
+        const approved = await ctx.confirmAction(await confirmHints(), {
+          title: "Erase this simulator?",
+          facts: [
+            `Every app, login, and setting on ${target.name} (${target.udid}) will be deleted.`,
+            "This cannot be undone, and the simulator shuts down while it happens.",
+          ],
+          confirmLabel: "Erase permanently",
+        });
         if (!approved) throw new Error("Erase was not confirmed.");
         await ctx.live.erase(erase);
       } else if (shutdown !== undefined) {
@@ -391,14 +394,11 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         if (target === null || target.udid !== shutdown) {
           throw new Error("Only the simulator currently shown in the panel can be shut down.");
         }
-        const approved = await ctx.confirmAction(
-          { threadId, projectId },
-          {
-            title: "Shut down this simulator?",
-            facts: [`The running simulator ${target.name} (${target.udid}) and its active streams will stop.`],
-            confirmLabel: "Shut down",
-          },
-        );
+        const approved = await ctx.confirmAction(await confirmHints(), {
+          title: "Shut down this simulator?",
+          facts: [`The running simulator ${target.name} (${target.udid}) and its active streams will stop.`],
+          confirmLabel: "Shut down",
+        });
         if (!approved) throw new Error("Shutdown was not confirmed.");
         await ctx.live.shutdown(shutdown);
       } else {
@@ -437,7 +437,13 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async purgeApply(hints: { threadId?: string | null; projectId?: string | null }) {
-      const approved = await ctx.confirmAction(hints, {
+      const confirmHints = {
+        threadId: hints.threadId,
+        projectId:
+          hints.projectId ??
+          (hints.threadId == null ? (await ctx.scopeForThread(null))?.projectId ?? null : null),
+      };
+      const approved = await ctx.confirmAction(confirmHints, {
         title: "Remove every stored simulator frame?",
         facts: [
           "All captured frames, preview runs, baselines, and their database records will be removed.",

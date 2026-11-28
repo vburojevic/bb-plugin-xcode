@@ -55,6 +55,8 @@ export interface CollectorDeps {
   io?: MachineIO;
   /** Extra checkouts to scan for DerivedData on that Mac (thread scopes). */
   scanPaths?(): readonly string[];
+  /** Oldest manifest entry worth folding (matches retention cutoff). */
+  notBefore?: () => number | null;
 }
 
 /**
@@ -149,6 +151,7 @@ export class Collector {
         dataDir: deps.dataDir,
         resolveTool: () => this.resolveTool(),
         observer: new ProcessObserver(),
+        notBefore: deps.notBefore,
       });
   }
 

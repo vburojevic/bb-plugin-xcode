@@ -12,7 +12,7 @@
  */
 
 import { stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { readTextFileBounded } from "./bounded-file";
 
 export interface GitInfo {
@@ -81,7 +81,9 @@ export async function gitInfoFor(startPath: string): Promise<GitInfo | null> {
       const content = await readTextFileBounded(gitPath, MAX_GIT_POINTER_BYTES).catch(() => null);
       const gitdir = content ? parseGitFile(content) : null;
       const head = gitdir
-        ? await readTextFileBounded(join(gitdir, "HEAD"), MAX_GIT_POINTER_BYTES).catch(() => null)
+        ? await readTextFileBounded(resolve(dir, gitdir, "HEAD"), MAX_GIT_POINTER_BYTES).catch(
+            () => null,
+          )
         : null;
       return {
         root: dir,

@@ -23,7 +23,8 @@ export interface PrivateStreamRouteDeps {
   streamPath(udid: string, codec: "avcc" | "mjpeg"): string;
 }
 
-const UDID_PATTERN = /^[0-9A-Fa-f-]{36}$/;
+const UDID_PATTERN =
+  /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 
 export function makePresenceRouteHandler(
   deps: PrivateStreamRouteDeps,

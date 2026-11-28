@@ -98,5 +98,5 @@ export function WorkerSwarm({ run }: { run: RunDto }) {
 }
 
 function Slot({ children }: { children: React.ReactNode }) {
-  return <div className="flex flex-col gap-1.5 px-3.5 pb-3">{children}</div>;
+  return <div className="flex flex-col gap-1.5 pb-3">{children}</div>;
 }

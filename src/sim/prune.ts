@@ -48,7 +48,9 @@ export interface PruneInput {
  * policy is testable against a database and nothing else.
  */
 export function planPrune(input: PruneInput): PrunePlan {
-  const looks = allLooks(input.db).filter((look) => look.bytesTotal > 0);
+  const looks = allLooks(input.db).filter(
+    (look) => look.bytesTotal > 0 && look.status !== "running",
+  );
   const evict: Look[] = [];
   const seen = new Set<string>();
 

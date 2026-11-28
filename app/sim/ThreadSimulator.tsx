@@ -131,7 +131,11 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
       <LivePanel
         state={live.state}
         devices={live.devices}
-        onStart={(device) => void live.start(device)}
+        onStart={(device) => {
+          void live.start(device).catch((error: unknown) => {
+            toast.error(error instanceof Error ? error.message : String(error));
+          });
+        }}
         onRefresh={live.refresh}
         onStall={live.reportStall}
         onAlive={live.reportAlive}
@@ -161,13 +165,23 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
                 const udid = live.state?.device?.udid;
                 if (udid === undefined) return;
                 setBusy(true);
-                void live.shutdown(udid).finally(() => setBusy(false));
+                void live
+                  .shutdown(udid)
+                  .catch((error: unknown) => {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => setBusy(false));
               }}
               onErase={() => {
                 const udid = live.state?.device?.udid;
                 if (udid === undefined) return;
                 setBusy(true);
-                void live.erase(udid).finally(() => setBusy(false));
+                void live
+                  .erase(udid)
+                  .catch((error: unknown) => {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => setBusy(false));
               }}
             />
           )

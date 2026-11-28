@@ -54,6 +54,7 @@ export const readProcessIdentity: ReadIdentity = (pid) =>
       resolve(null);
       return;
     }
+    const sampledAt = Date.now();
     execFile(
       "/bin/ps",
       // `-ww`: never truncate the command column. The marker this check looks
@@ -72,7 +73,7 @@ export const readProcessIdentity: ReadIdentity = (pid) =>
           else reject(new ProcessInspectionError(`ps -p ${pid} failed: ${error.message}`));
           return;
         }
-        resolve(parseIdentity(stdout, Date.now()));
+        resolve(parseIdentity(stdout, Math.round((sampledAt + Date.now()) / 2)));
       },
     );
   });

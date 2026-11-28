@@ -445,7 +445,14 @@ export const rpcContract = defineRpcContract({
   },
   /** Accept one identity's new truth without accepting the other 147. */
   stillsAcceptIdentity: {
-    input: z.object({ lookId: z.string(), identity: z.string() }).strict(),
+    input: z
+      .object({
+        lookId: z.string(),
+        identity: z.string(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ ok: z.boolean() }).strict(),
   },
   baselineShow: {
@@ -461,11 +468,22 @@ export const rpcContract = defineRpcContract({
       .strict(),
   },
   baselineSet: {
-    input: z.object({ lookId: z.string() }).strict(),
+    input: z
+      .object({
+        lookId: z.string(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ ok: z.boolean(), replaced: z.string().nullable() }).strict(),
   },
   baselineClear: {
-    input: z.null(),
+    input: z
+      .object({
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ ok: z.boolean() }).strict(),
   },
   onboardPlan: {
@@ -474,11 +492,24 @@ export const rpcContract = defineRpcContract({
      * and is looking at a terminal. The panel never sets it: a mount must not
      * hold a handler open for the tens of seconds `xcodebuild -list` takes.
      */
-    input: z.object({ project: z.string().optional(), wait: z.boolean().optional() }).strict(),
+    input: z
+      .object({
+        project: z.string().optional(),
+        wait: z.boolean().optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: onboardPlanSchema,
   },
   onboardApply: {
-    input: z.object({ project: z.string().optional() }).strict(),
+    input: z
+      .object({
+        project: z.string().optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ written: z.array(z.string()), manualSteps: z.array(z.string()), error: z.string().nullable() }).strict(),
   },
   /**

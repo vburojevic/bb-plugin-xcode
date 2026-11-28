@@ -18,6 +18,7 @@
  *  - checkouts to scan only as directories, walked without following links.
  */
 
+import { randomBytes } from "node:crypto";
 import { readdir, readFile, realpath, stat, writeFile, mkdir, rename } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 
@@ -68,7 +69,7 @@ export interface HostWatchDeps {
 
 export class HostWatch {
   private readonly observer: ProcessObserver;
-  private observed: Set<string> | null = null;
+  private observedPromise: Promise<Set<string>> | null = null;
   private tool: Promise<string | null> | null = null;
 
   constructor(private readonly deps: HostWatchDeps) {
@@ -102,7 +103,7 @@ export class HostWatch {
       // A `-resultBundlePath` is relative to the build's own directory, which
       // only this Mac knows; the server stores what it is told as the path.
       const bundle = absoluteFrom(activity.resultBundlePath, activity.cwd);
-      if (bundle !== null && isUnder(bundle, this.buildsDir)) continue;
+      if (bundle !== null && (await isUnderReal(bundle, this.buildsDir))) continue;
       // Only a path a build named joins the bundles it may read; one found on
       // disk is read where it was found, under that root's fence, or not at all.
       if (bundle !== null && !activity.resultBundleFound) await this.remember(bundle);
@@ -158,7 +159,7 @@ export class HostWatch {
       for (const file of files) {
         let xml: string;
         try {
-          xml = await readTextFileBounded(file.path, MAX_LOG_MANIFEST_BYTES);
+          xml = await readTextFileBounded(file.path, MAX_LOG_MANIFEST_BYTES, { noFollow: true });
         } catch {
           unread = true;
           continue;
@@ -267,18 +268,19 @@ export class HostWatch {
 
   // ------------------------------------------------- bundles builds named
 
-  private async observedBundles(): Promise<Set<string>> {
-    if (this.observed) return this.observed;
-    const path = join(this.deps.dataDir, OBSERVED_FILE);
-    let paths: string[] = [];
-    try {
-      const raw = JSON.parse(await readFile(path, "utf8")) as unknown;
-      if (Array.isArray(raw)) paths = raw.filter((entry): entry is string => typeof entry === "string");
-    } catch {
-      // None yet, or unreadable: start over.
-    }
-    this.observed = new Set(paths.slice(-MAX_OBSERVED_BUNDLES));
-    return this.observed;
+  private observedBundles(): Promise<Set<string>> {
+    this.observedPromise ??= (async () => {
+      const path = join(this.deps.dataDir, OBSERVED_FILE);
+      let paths: string[] = [];
+      try {
+        const raw = JSON.parse(await readFile(path, "utf8")) as unknown;
+        if (Array.isArray(raw)) paths = raw.filter((entry): entry is string => typeof entry === "string");
+      } catch {
+        // None yet, or unreadable: start over.
+      }
+      return new Set(paths.slice(-MAX_OBSERVED_BUNDLES));
+    })();
+    return this.observedPromise;
   }
 
   /**
@@ -294,7 +296,7 @@ export class HostWatch {
       observed.delete(observed.values().next().value!);
     }
     const path = join(this.deps.dataDir, OBSERVED_FILE);
-    const temp = `${path}.${process.pid}.tmp`;
+    const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       await mkdir(this.deps.dataDir, { recursive: true });
       await writeFile(temp, JSON.stringify([...observed]));
@@ -354,6 +356,19 @@ function isCleanAbsolute(path: string): boolean {
 
 function isUnder(path: string, base: string): boolean {
   return path === base || path.startsWith(`${base}/`);
+}
+
+/** True when `path` is inside `base` lexically or after resolving symlinks on either side. */
+async function isUnderReal(path: string, base: string): Promise<boolean> {
+  if (isUnder(path, base)) return true;
+  const realBase = await realpath(base).catch(() => null);
+  if (realBase === null) return false;
+  if (isUnder(path, realBase)) return true;
+  const realPath = await realpath(path).catch(async () => {
+    const realParent = await realpath(dirname(path)).catch(() => null);
+    return realParent === null ? null : join(realParent, basename(path));
+  });
+  return realPath !== null && isUnder(realPath, realBase);
 }
 
 async function isDirectory(path: string): Promise<boolean> {
