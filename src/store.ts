@@ -285,6 +285,8 @@ export interface Statement {
 export interface Db {
   prepare(sql: string): Statement;
   transaction<T extends (...args: never[]) => unknown>(fn: T): T;
+  pragma?(source: string, options?: { simple?: boolean }): unknown;
+  exec?(sql: string): unknown;
 }
 
 /**
@@ -1152,10 +1154,33 @@ export class Store {
   }
 
   /**
+   * Drop old `unknown`/`ended` noise rows (toolchain lookups like
+   * `xcodebuild -find` that carry neither a scheme nor a DerivedData root and
+   * never receive a verdict) on a shorter retention window than real builds.
+   */
+  pruneNoiseRuns(cutoff: number): number {
+    const runTxn = this.db.transaction((before: number): number => {
+      const filter =
+        `started_at < ? AND kind = 'unknown' AND status = 'ended' AND scheme IS NULL AND root IS NULL`;
+      this.sql(
+        `DELETE FROM finding WHERE run_id IN (SELECT id FROM run WHERE ${filter})`,
+      ).run(before);
+      this.sql(
+        `DELETE FROM test_case WHERE run_id IN (SELECT id FROM run WHERE ${filter})`,
+      ).run(before);
+      const result = this.sql(`DELETE FROM run WHERE ${filter}`).run(
+        before,
+      ) as { changes?: number };
+      return result?.changes ?? 0;
+    });
+    return runTxn(cutoff);
+  }
+
+  /**
    * Delete finding/test_case rows whose run no longer exists. `prune` deletes
    * children of runs it is about to delete, but rows orphaned by any other
-   * path (crashes mid-write, pre-fix data) accumulated forever — measured at
-   * 16k child rows against 404 runs.
+   * path (crashes mid-write, pre-fix data) accumulated forever (measured at
+   * 16k child rows against 404 runs).
    */
   pruneOrphans(): number {
     const findings = this.sql(
@@ -1170,7 +1195,7 @@ export class Store {
   /**
    * Drop roots nothing has referenced since the cutoff.
    *
-   * A stale root makes every sweep slower forever — it is a directory tree the
+   * A stale root makes every sweep slower forever: it is a directory tree the
    * collector keeps walking for manifests that will never change again.
    */
   pruneRoots(cutoff: number): number {
@@ -1183,15 +1208,87 @@ export class Store {
   /**
    * Fold the write-ahead log back into the database file.
    *
-   * Without this the WAL grows unbounded between restarts: the visible "4.8MB
-   * db" was measured at 82% WAL.
+   * `PASSIVE` is non-blocking and safe on a lightweight periodic timer so the
+   * WAL does not grow to tens of megabytes between prunes. `TRUNCATE` runs in
+   * `runPrune` with `busy_timeout = 0` (restored in `finally`) so an active
+   * reader cannot stall the event loop, followed by best-effort `PRAGMA optimize`.
    */
-  checkpoint(): void {
-    this.sql(`PRAGMA wal_checkpoint(TRUNCATE)`).get();
+  checkpoint(mode: "PASSIVE" | "TRUNCATE" = "TRUNCATE"): void {
+    if (mode === "PASSIVE") {
+      try {
+        this.sql(`PRAGMA wal_checkpoint(PASSIVE)`).get();
+      } catch {
+        // A busy database will checkpoint on the next cycle.
+      }
+      return;
+    }
+
     try {
       this.sql(`PRAGMA optimize`).run();
     } catch {
-      // Best-effort planner statistics refresh.
+      // Best-effort planner statistics refresh before truncating the WAL.
+    }
+    let previousTimeout: number | null = null;
+    try {
+      const row = this.sql(`PRAGMA busy_timeout`).get() as
+        | { timeout?: number }
+        | undefined;
+      if (
+        typeof row?.timeout === "number" &&
+        Number.isFinite(row.timeout) &&
+        row.timeout > 0
+      ) {
+        previousTimeout = Math.floor(row.timeout);
+        this.sql(`PRAGMA busy_timeout = 0`).run();
+      }
+      this.sql(`PRAGMA wal_checkpoint(TRUNCATE)`).get();
+    } catch {
+      // A busy database will checkpoint on the next cycle.
+    } finally {
+      if (previousTimeout !== null) {
+        try {
+          this.db.prepare(`PRAGMA busy_timeout = ${previousTimeout}`).run();
+        } catch {
+          // Best-effort restore.
+        }
+      }
+    }
+  }
+
+  /** Non-blocking WAL checkpoint for the periodic maintenance timer. */
+  checkpointPassive(): void {
+    this.checkpoint("PASSIVE");
+  }
+
+  /**
+   * Ensure incremental auto-vacuum is enabled and reclaim freed pages.
+   *
+   * Switching an existing `auto_vacuum = 0` database to `INCREMENTAL` only
+   * takes effect once a `VACUUM` rewrites the file header; after that one-time
+   * transition, subsequent prune runs only do a bounded `incremental_vacuum`.
+   */
+  incrementalVacuum(pages = 200): void {
+    const safePages = Math.max(1, Math.floor(pages));
+    try {
+      const row = this.sql(`PRAGMA auto_vacuum`).get() as
+        | { auto_vacuum?: number }
+        | undefined;
+      if (row?.auto_vacuum !== 2) {
+        this.sql(`PRAGMA auto_vacuum = INCREMENTAL`).run();
+        this.sql(`VACUUM`).run();
+        return;
+      }
+      // `prepare(...).run()` steps only once in better-sqlite3 and reclaims a
+      // single page; `pragma()` / `exec()` drain the full requested page count.
+      if (typeof this.db.pragma === "function") {
+        this.db.pragma(`incremental_vacuum(${safePages})`);
+      } else if (typeof this.db.exec === "function") {
+        this.db.exec(`PRAGMA incremental_vacuum(${safePages})`);
+      } else {
+        this.db.prepare(`PRAGMA incremental_vacuum(${safePages})`).run();
+      }
+    } catch {
+      // Transiently locked or read-only DB; try again on the next prune.
     }
   }
 

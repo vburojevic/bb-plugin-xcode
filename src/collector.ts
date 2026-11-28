@@ -15,7 +15,7 @@
  */
 
 import { Engine, type ArtifactOwner } from "./engine";
-import { parseSimctlList, type SimulatorRef } from "./destination";
+import { parseDestination, parseSimctlList, type SimulatorRef } from "./destination";
 import { findDeveloperTool, run as execTool } from "./exec";
 import {
   LocalMachine,
@@ -46,9 +46,15 @@ export interface CollectorDeps {
   dataDir: string;
   /**
    * Resolve a developer tool. Injectable so the sweep can be exercised on a
-   * machine with no Xcode — which is also what keeps the suite runnable in CI.
+   * machine with no Xcode, which is also what keeps the suite runnable in CI.
    */
-  findTool?(name: string): Promise<string | null>;
+  findTool?(name: string, signal?: AbortSignal): Promise<string | null>;
+  /**
+   * List local simulators. Defaults to `xcrun simctl list devices --json`;
+   * injectable so tests can verify refresh cadence and abort handling without
+   * spawning Xcode tools.
+   */
+  listSimulators?(signal?: AbortSignal): Promise<SimulatorRef[] | null>;
   /** The Mac this collector watches; null (the default) for this one. */
   hostId?: string | null;
   /** How that Mac is read. Defaults to this machine's own disk. */
@@ -62,18 +68,18 @@ export interface CollectorDeps {
 }
 
 /**
- * How often the simulator list is re-read, while something is building and
- * while nothing is.
+ * How often the simulator list is re-read while simulator work is active and
+ * while idle.
  *
- * `simctl list` is a real spawn (a few hundred ms), and the 20s cadence ran
- * forever regardless of whether the machine had built anything in a week —
- * three subprocesses a minute, in perpetuity, to keep a list nobody was
- * looking at fresh. The list still matters when idle (the panel shows booted
- * devices, and a finished run's `id=UDID` destination has to keep resolving
- * to a name), so this slows down rather than stopping.
+ * `simctl list` is a real spawn (a few hundred ms). Refreshing every 60s when
+ * simulator builds are running (or on-demand when the panel asks or a build
+ * targets an unknown simulator UDID) and every 10m while idle keeps destination
+ * names and booted badges fresh without hammering `xcrun simctl` every 20s.
  */
-const SIM_REFRESH_BUSY_MS = 20_000;
-const SIM_REFRESH_IDLE_MS = 10 * 60_000;
+export const SIM_REFRESH_BUSY_MS = 60_000;
+export const SIM_REFRESH_IDLE_MS = 10 * 60_000;
+const SIM_REFRESH_UNKNOWN_UDID_MIN_MS = 10_000;
+const MAX_PROBED_UNKNOWN_SIM_IDS = 500;
 /**
  * The project list is a loopback HTTP fetch into the bb server; under heavy
  * host load or around sleep/wake it can fail or hang. The timeout keeps a
@@ -127,11 +133,19 @@ export class Collector {
   /** Each root's workspace, as its manifests' reader reported it. */
   private readonly rootWorkspaces = new Map<string, string | null>();
   private simulators: SimulatorRef[] = [];
-  private lastSimRefreshAt = 0;
+  private readonly knownSimulatorIds = new Set<string>();
+  /**
+   * Bare `id=<UDID>` destinations already probed against `simctl list` and
+   * absent (e.g. physical devices), so they trigger at most one forced refresh
+   * instead of re-spawning `simctl` every 10s forever.
+   */
+  private readonly probedUnknownSimulatorIds = new Set<string>();
+  private lastSimRefreshAt: number | null = null;
+  private simRefreshInFlight: Promise<boolean> | null = null;
   private xcresultTool: string | null | undefined;
   private lastActivities: LiveActivity[] = [];
   private lastScanAt: number | null = null;
-  /** Parse attempts per unparseable bundle; ≥5 marks it permanently seen. */
+  /** Parse attempts per unparseable bundle; >=5 marks it permanently seen. */
   private readonly bundleAttempts = new Map<string, number>();
   /** Bundles whose poisoned seen-marker was already cleared this load. */
   private readonly reparsedBundles = new Set<string>();
@@ -139,7 +153,7 @@ export class Collector {
   private readonly inFlightBundles = new Set<string>();
   /** Single-flight fullScan promise so overlapping rescan and cron runs share one pass. */
   private scanInFlight: Promise<boolean> | null = null;
-  /** Last upsertRoot per root — throttles per-tick WAL churn. */
+  /** Last upsertRoot per root; throttles per-tick WAL churn. */
   private readonly rootUpsertAt = new Map<string, number>();
   /** Consecutive listProjects failures; arms the breaker below. */
   private projectFailureStreak = 0;
@@ -155,7 +169,7 @@ export class Collector {
       deps.io ??
       new LocalMachine({
         dataDir: deps.dataDir,
-        resolveTool: () => this.resolveTool(),
+        resolveTool: (signal) => this.resolveTool(signal),
         observer: new ProcessObserver(),
         notBefore: deps.notBefore,
       });
@@ -177,7 +191,7 @@ export class Collector {
     return this.lastActivities;
   }
 
-  /** Every known simulator — used to resolve `id=UDID` destinations. */
+  /** Every known simulator, used to resolve `id=UDID` destinations. */
   getSimulators(): SimulatorRef[] {
     return this.simulators;
   }
@@ -187,23 +201,135 @@ export class Collector {
     return this.simulators.filter((sim) => sim.state === "Booted");
   }
 
-  private async refreshSimulators(now: number, busy: boolean): Promise<void> {
-    const interval = busy ? SIM_REFRESH_BUSY_MS : SIM_REFRESH_IDLE_MS;
-    if (now - this.lastSimRefreshAt < interval) return;
-    this.lastSimRefreshAt = now;
+  /**
+   * Re-read the local simulator list if due, forwarding `signal` so a plugin
+   * dispose or reload kills `xcrun simctl` immediately. Returns true when the
+   * known simulator list changed.
+   */
+  async refreshSimulators(
+    now = Date.now(),
+    options: {
+      busy?: boolean;
+      force?: boolean;
+      unknownUdids?: readonly string[];
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<boolean> {
+    if (this.hostId !== null || options.signal?.aborted) return false;
+    const interval = options.force
+      ? SIM_REFRESH_UNKNOWN_UDID_MIN_MS
+      : options.busy
+        ? SIM_REFRESH_BUSY_MS
+        : SIM_REFRESH_IDLE_MS;
+    if (this.lastSimRefreshAt !== null && now - this.lastSimRefreshAt < interval) {
+      return false;
+    }
+    if (this.simRefreshInFlight) return this.simRefreshInFlight;
+
+    const runRefresh = (async (): Promise<boolean> => {
+      const next = this.deps.listSimulators
+        ? await this.deps.listSimulators(options.signal)
+        : await this.readLocalSimulators(options.signal);
+      if (options.signal?.aborted) return false;
+      this.lastSimRefreshAt = now;
+      if (next === null) return false; // keep last good list
+      const changed = !sameSimulatorList(this.simulators, next);
+      this.simulators = next;
+      this.knownSimulatorIds.clear();
+      for (const sim of next) {
+        const lower = sim.udid.toLowerCase();
+        this.knownSimulatorIds.add(lower);
+        this.probedUnknownSimulatorIds.delete(lower);
+      }
+      if (options.unknownUdids) {
+        for (const id of options.unknownUdids) {
+          const lower = id.toLowerCase();
+          if (this.knownSimulatorIds.has(lower)) continue;
+          if (this.probedUnknownSimulatorIds.size >= MAX_PROBED_UNKNOWN_SIM_IDS) {
+            const oldest = this.probedUnknownSimulatorIds.values().next().value;
+            if (oldest !== undefined) this.probedUnknownSimulatorIds.delete(oldest);
+          }
+          this.probedUnknownSimulatorIds.add(lower);
+        }
+      }
+      return changed;
+    })();
+
+    this.simRefreshInFlight = runRefresh;
+    try {
+      return await runRefresh;
+    } finally {
+      if (this.simRefreshInFlight === runRefresh) {
+        this.simRefreshInFlight = null;
+      }
+    }
+  }
+
+  private async readLocalSimulators(
+    signal?: AbortSignal,
+  ): Promise<SimulatorRef[] | null> {
     // The FULL list, not just booted: a run's `id=UDID` destination must still
     // resolve to a name after that simulator shuts down.
     const result = await execTool(
       "/usr/bin/xcrun",
       ["simctl", "list", "devices", "--json"],
-      { timeoutMs: 8_000 },
+      { timeoutMs: 8_000, signal },
     );
-    if (result.code !== 0 || !result.stdout.trim()) return; // keep last good list
-    try {
-      this.simulators = parseSimctlList(JSON.parse(result.stdout));
-    } catch {
-      /* keep last good list */
+    if (signal?.aborted || result.code !== 0 || !result.stdout.trim()) {
+      return null;
     }
+    try {
+      return parseSimctlList(JSON.parse(result.stdout));
+    } catch {
+      return null;
+    }
+  }
+
+  private hasSimulatorActivity(activities: readonly LiveActivity[]): boolean {
+    return activities.some((activity) => {
+      if (!activity.destination) return false;
+      const fields = parseDestination(activity.destination);
+      const platform = fields["platform"]?.toLowerCase();
+      if (platform !== undefined && !platform.includes("simulator")) {
+        return false;
+      }
+      const generic = fields["generic/platform"]?.toLowerCase();
+      if (generic !== undefined && !generic.includes("simulator")) {
+        return false;
+      }
+      if (platform?.includes("simulator") || generic?.includes("simulator")) {
+        return true;
+      }
+      const id = fields["id"]?.toLowerCase();
+      return typeof id === "string" && !this.probedUnknownSimulatorIds.has(id);
+    });
+  }
+
+  private unprobedUnknownSimulatorUdids(
+    activities: readonly LiveActivity[],
+  ): string[] {
+    const unknown: string[] = [];
+    for (const activity of activities) {
+      if (!activity.destination) continue;
+      const fields = parseDestination(activity.destination);
+      const platform = fields["platform"]?.toLowerCase();
+      if (platform !== undefined && !platform.includes("simulator")) {
+        continue;
+      }
+      const generic = fields["generic/platform"]?.toLowerCase();
+      if (generic !== undefined && !generic.includes("simulator")) {
+        continue;
+      }
+      const id = fields["id"]?.toLowerCase();
+      if (
+        typeof id === "string" &&
+        !this.knownSimulatorIds.has(id) &&
+        !this.probedUnknownSimulatorIds.has(id)
+      ) {
+        unknown.push(id);
+      }
+    }
+    return unknown;
   }
 
   /**
@@ -247,8 +373,8 @@ export class Collector {
     return best?.id ?? null;
   }
 
-  async isXcodeAvailable(): Promise<boolean> {
-    return (await this.resolveTool()) !== null;
+  async isXcodeAvailable(signal?: AbortSignal): Promise<boolean> {
+    return (await this.resolveTool(signal)) !== null;
   }
 
   /**
@@ -262,17 +388,73 @@ export class Collector {
   }
 
   private toolPromise: Promise<string | null> | undefined;
+  private toolAbort: AbortController | null = null;
+  private toolWaiters = 0;
 
-  private resolveTool(): Promise<string | null> {
+  private resolveTool(signal?: AbortSignal): Promise<string | null> {
+    if (this.xcresultTool !== undefined) {
+      return Promise.resolve(this.xcresultTool);
+    }
+    if (signal?.aborted) {
+      return Promise.resolve(null);
+    }
     // Memoize the PROMISE, not the result: the old memo only stuck after the
     // first `xcrun --find` completed, so every overview call arriving before
-    // that spawned its own cold xcrun (~300-800ms each — the measured
-    // 513ms/call average).
-    const find = this.deps.findTool ?? findDeveloperTool;
-    return (this.toolPromise ??= find("xcresulttool").then((tool) => {
-      this.xcresultTool = tool;
-      return tool;
-    }));
+    // that spawned its own cold xcrun (~300-800ms each). Drive cancellation
+    // through a ref-counted controller so one caller aborting does not cancel
+    // the shared probe for other live callers.
+    if (!this.toolPromise) {
+      const find = this.deps.findTool ?? findDeveloperTool;
+      const controller = new AbortController();
+      this.toolAbort = controller;
+      const pending = find("xcresulttool", controller.signal).then((tool) => {
+        if (this.toolAbort === controller) this.toolAbort = null;
+        // An aborted probe is not evidence that Xcode is missing.
+        if (controller.signal.aborted && tool === null) {
+          if (this.toolPromise === pending) this.toolPromise = undefined;
+          return null;
+        }
+        this.xcresultTool = tool;
+        return tool;
+      });
+      this.toolPromise = pending;
+    }
+
+    const activePromise = this.toolPromise;
+    const activeController = this.toolAbort;
+    this.toolWaiters += 1;
+
+    return new Promise<string | null>((resolve, reject) => {
+      let done = false;
+      const release = (): void => {
+        if (done) return;
+        done = true;
+        signal?.removeEventListener("abort", onAbort);
+        this.toolWaiters = Math.max(0, this.toolWaiters - 1);
+      };
+      const onAbort = (): void => {
+        release();
+        if (
+          this.toolWaiters === 0 &&
+          activeController !== null &&
+          this.toolAbort === activeController
+        ) {
+          activeController.abort();
+        }
+        resolve(null);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      activePromise.then(
+        (tool) => {
+          release();
+          resolve(tool);
+        },
+        (error: unknown) => {
+          release();
+          reject(error);
+        },
+      );
+    });
   }
 
   // ------------------------------------------------------------------ probe
@@ -308,16 +490,22 @@ export class Collector {
     if (signal?.aborted) return false;
     // The simulator list is this machine's; another Mac's builds are named by
     // their destination string alone.
+    let simulatorsChanged = false;
     if (this.hostId === null) {
-      await this.refreshSimulators(now, activities.length > 0).catch(
-        () => undefined,
-      );
+      const unknownUdids = this.unprobedUnknownSimulatorUdids(activities);
+      simulatorsChanged = await this.refreshSimulators(now, {
+        busy: this.hasSimulatorActivity(activities),
+        force: unknownUdids.length > 0,
+        unknownUdids,
+        signal,
+      }).catch(() => false);
+      if (signal?.aborted) return false;
     }
 
     this.deps.engine.notePresence(this.hostId, this.io.services?.() ?? null);
     let changed = this.deps.engine.foldSnapshot(activities, now, this.hostId);
     if (this.deps.engine.expireFinishing(now)) changed = true;
-    return changed;
+    return changed || simulatorsChanged;
   }
 
   // -------------------------------------------------------------- discovery
@@ -559,7 +747,8 @@ export class Collector {
 
       this.inFlightBundles.add(bundle);
       try {
-        const parsed = await this.io.parseBundle(bundle);
+        const parsed = await this.io.parseBundle(bundle, signal);
+        if (signal?.aborted) return changed;
         if (parsed.status === "unavailable") {
           parserUnavailable = true;
           continue;
@@ -633,4 +822,24 @@ export class Collector {
     this.scanInFlight = run;
     return run;
   }
+}
+
+function sameSimulatorList(
+  a: readonly SimulatorRef[],
+  b: readonly SimulatorRef[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.udid !== right.udid ||
+      left.name !== right.name ||
+      left.os !== right.os ||
+      left.state !== right.state
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

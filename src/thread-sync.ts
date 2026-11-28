@@ -14,8 +14,8 @@ import {
   type ThreadEventLike,
 } from "./thread-outcome";
 
-/** Events fetched per request. The API pages forward only. */
-const PAGE_SIZE = 1000;
+/** Events fetched per request. The bb thread-events API caps `limit` at 100. */
+export const PAGE_SIZE = 100;
 
 /**
  * Pages per reconciliation.
@@ -24,7 +24,7 @@ const PAGE_SIZE = 1000;
  * reads one short page. Twenty keeps a malformed or unbounded history from
  * becoming plugin work forever.
  */
-const MAX_PAGES = 20;
+export const MAX_PAGES = 20;
 
 /**
  * How far back the cursor may be held by a launcher that never reported.
@@ -143,21 +143,34 @@ export class ThreadSync {
 
         const rows: ThreadEventLike[] = [];
         let afterSeq = this.cursors.get(threadId);
-        let lastSeq: number | null = null;
+        const parsedCursor =
+          afterSeq !== undefined && /^\d+$/.test(afterSeq)
+            ? Number(afterSeq)
+            : null;
+        let lastSeq: number | null =
+          parsedCursor !== null && Number.isFinite(parsedCursor)
+            ? parsedCursor
+            : null;
+        let advanced = false;
         for (let page = 0; page < MAX_PAGES; page++) {
           const batch = (await this.deps.listEvents({
             threadId,
-            ...(afterSeq ? { afterSeq } : {}),
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
             limit: String(PAGE_SIZE),
           })) as ThreadEventLike[];
           // A reload can land between pages; the next SDK call and the engine/kv
           // writes below would then touch a stale handle.
           if (this.deps.isDisposed()) return;
+          if (batch.length === 0) break;
+          const batchLastSeq = batch[batch.length - 1]!.seq;
+          // Guard against malformed or non-advancing API pages regressing the
+          // saved cursor or looping until MAX_PAGES.
+          if (!Number.isFinite(batchLastSeq)) break;
+          if (lastSeq !== null && batchLastSeq <= lastSeq) break;
           rows.push(...batch);
-          if (batch.length > 0) {
-            lastSeq = batch[batch.length - 1]!.seq;
-            afterSeq = String(lastSeq);
-          }
+          lastSeq = batchLastSeq;
+          advanced = true;
+          afterSeq = String(lastSeq);
           if (batch.length < PAGE_SIZE) break;
         }
 
@@ -179,7 +192,7 @@ export class ThreadSync {
         }
 
         if (this.deps.isDisposed()) return;
-        if (lastSeq !== null) {
+        if (advanced && lastSeq !== null) {
           this.cursors.set(threadId, String(this.nextCursor(rows, lastSeq)));
           await this.persistCursors();
         }

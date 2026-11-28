@@ -111,7 +111,7 @@ export interface MachineIO {
     signal?: AbortSignal,
   ): Promise<RootManifests[]>;
   listBundles(roots: readonly string[], claimed: readonly string[]): Promise<BundleListing>;
-  parseBundle(path: string): Promise<ParsedBundle>;
+  parseBundle(path: string, signal?: AbortSignal): Promise<ParsedBundle>;
 }
 
 /** The machine running bb. */
@@ -123,7 +123,7 @@ export class LocalMachine implements MachineIO {
     private readonly deps: {
       dataDir: string;
       /** xcresulttool, resolved once and shared with the overview. */
-      resolveTool(): Promise<string | null>;
+      resolveTool(signal?: AbortSignal): Promise<string | null>;
       observer?: ProcessObserver;
       /** Oldest manifest entry worth folding (matches retention cutoff). */
       notBefore?: () => number | null;
@@ -225,10 +225,17 @@ export class LocalMachine implements MachineIO {
     return { candidates: list, finalized };
   }
 
-  async parseBundle(path: string): Promise<ParsedBundle> {
-    const tool = await this.deps.resolveTool();
+  async parseBundle(path: string, signal?: AbortSignal): Promise<ParsedBundle> {
+    if (signal?.aborted) return { status: "empty" };
+    const tool = await this.deps.resolveTool(signal);
+    if (signal?.aborted) return { status: "empty" };
     if (!tool) return { status: "unavailable", reason: "xcresulttool was not found." };
-    return parseBundleWith(tool, path, xcresultJson);
+    return parseBundleWith(
+      tool,
+      path,
+      (toolPath, args) => xcresultJson(toolPath, args, signal),
+      signal,
+    );
   }
 
   private async workspaceOf(root: string): Promise<string | null> {
@@ -255,11 +262,14 @@ export async function parseBundleWith(
   tool: string,
   path: string,
   query: (tool: string, args: readonly string[]) => Promise<unknown | null>,
+  signal?: AbortSignal,
 ): Promise<ParsedBundle> {
+  if (signal?.aborted) return { status: "empty" };
   const [rawBuild, rawSummary] = await Promise.all([
     query(tool, ["get", "build-results", "--path", path]),
     query(tool, ["get", "test-results", "summary", "--path", path]),
   ]);
+  if (signal?.aborted) return { status: "empty" };
   const build = parseBuildResults(rawBuild);
   const summary = parseTestSummary(rawSummary);
   if (!build && !summary) return { status: "empty" };
@@ -267,5 +277,6 @@ export async function parseBundleWith(
     summary && summary.total > 0
       ? parseTestNodes(await query(tool, ["get", "test-results", "tests", "--path", path]))
       : [];
+  if (signal?.aborted) return { status: "empty" };
   return { status: "ok", build, summary, tests };
 }
