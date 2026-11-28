@@ -969,4 +969,69 @@ describe("a launch the worker did not finish", () => {
     expect(pruned).toMatchObject({ removed: 1, remaining: 0 });
     expect(existsSync(dir)).toBe(false);
   });
+
+  it("wakes build tailing via experimental_watch without waiting for the fallback poll", async () => {
+    const ws = workspace();
+    const watchState: { root: string | null; trigger: (() => void) | null; disposed: boolean } = {
+      root: null,
+      trigger: null,
+      disposed: false,
+    };
+    const harness = experimental_createHostEntryHarness(
+      createHostEntry({
+        xcodebuildBinary: ws.fake,
+        pollMs: 10_000,
+        progressIntervalMs: 0,
+        livenessMs: 10_000,
+      }),
+      {
+        experimental_paths: { dataDir: ws.dataDir, tempDir: join(ws.base, "temp") },
+        experimental_watch: async (options, listener) => {
+          watchState.root = options.rootPath;
+          watchState.trigger = () =>
+            void listener({
+              kind: "changed",
+              changes: [{ path: join(options.rootPath, "exit"), type: "create" }],
+            });
+          return {
+            dispose: async () => {
+              watchState.disposed = true;
+            },
+          };
+        },
+      },
+    );
+    harnesses.push(harness);
+
+    const started = await start(harness, ws.checkout, "pass");
+    await until(() => watchState.root !== null && existsSync(join(ws.dataDir, "builds", started.buildId, "exit")));
+    expect(watchState.root).toBe(join(ws.dataDir, "builds", started.buildId));
+
+    const wokenAt = Date.now();
+    watchState.trigger?.();
+    const exited = await until(() => exitedSignal(harness, started.buildId), 2_000);
+    expect(exited.status).toBe("exited");
+    expect(exited.exitCode).toBe(0);
+    // Woken by watchDir well before the 10s fallback poll.
+    expect(Date.now() - wokenAt).toBeLessThan(2_000);
+    await until(() => watchState.disposed, 2_000);
+  });
+
+  it("aborts host build RPCs promptly when context.signal is already aborted", async () => {
+    const ws = workspace();
+    const builds = new HostBuilds({ dataDir: ws.dataDir, xcodebuildBinary: ws.fake });
+    const controller = new AbortController();
+    controller.abort(new Error("rpc cancelled"));
+
+    await expect(
+      builds.validate(
+        { argv: ["/usr/bin/xcodebuild", "-scheme", "App", "build"], root: ws.checkout },
+        controller.signal,
+      ),
+    ).rejects.toThrow("rpc cancelled");
+
+    await expect(
+      builds.prune({ maxAgeMs: 86_400_000, maxTotalBytes: 1024 }, controller.signal),
+    ).rejects.toThrow("rpc cancelled");
+  });
 });

@@ -330,7 +330,13 @@ export const onboardPlanSchema = z
 
 export const rpcContract = defineRpcContract({
   doctor: {
-    input: z.object({ refresh: z.boolean().optional() }).strict(),
+    input: z
+      .object({
+        refresh: z.boolean().optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: doctorSchema,
   },
   devices: {
@@ -397,13 +403,21 @@ export const rpcContract = defineRpcContract({
       .object({
         label: z.string().max(120).optional(),
         settleMs: z.number().int().min(0).max(5000).optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
       })
       .strict(),
     output: z.object({ frame: frameSchema, summary: z.string() }).strict(),
   },
   /** The Frames strip: the last captures from this device, newest first. */
   liveFrames: {
-    input: z.object({ limit: z.number().int().min(1).max(48).optional() }).strict(),
+    input: z
+      .object({
+        limit: z.number().int().min(1).max(48).optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ frames: z.array(frameSchema) }).strict(),
   },
   /** Enqueue a render. Returns immediately with the look id. */
@@ -420,12 +434,25 @@ export const rpcContract = defineRpcContract({
   },
   /** The latest run for this scope, or the nothing-has-run-yet state. */
   stillsLatest: {
-    input: z.object({ lookId: z.string().optional() }).strict(),
+    input: z
+      .object({
+        lookId: z.string().optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: lookSummarySchema,
   },
   /** One preview's frames over time, newest first. */
   stillsIdentityHistory: {
-    input: z.object({ identity: z.string(), limit: z.number().int().min(1).max(60).optional() }).strict(),
+    input: z
+      .object({
+        identity: z.string(),
+        limit: z.number().int().min(1).max(60).optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z
       .object({
         identity: z.string(),
@@ -456,7 +483,15 @@ export const rpcContract = defineRpcContract({
     output: z.object({ ok: z.boolean() }).strict(),
   },
   baselineShow: {
-    input: z.null(),
+    input: z.union([
+      z.null(),
+      z
+        .object({
+          threadId: z.string().nullable().optional(),
+          projectId: z.string().nullable().optional(),
+        })
+        .strict(),
+    ]),
     output: z
       .object({
         lookId: z.string().nullable(),

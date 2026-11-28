@@ -7,7 +7,7 @@
  * cannot show it while the call that would tell it is still open. `doctor`
  * answers from the preflight cache.
  */
-import type { Ctx } from "./context.js";
+import { cleanScopeHints, type Ctx } from "./context.js";
 import type { LiveState } from "./live.js";
 import { DRIVABLE_PLATFORMS, findDeviceByNameOrUdid, pickDefaultDevice, SimctlError, type SimDevice } from "./devices.js";
 import { pickSimulator, udidFromDestination, type RunDestination } from "./pick.js";
@@ -20,10 +20,11 @@ import { pickSimulator, udidFromDestination, type RunDestination } from "./pick.
  */
 const RECENT_DESTINATION_LIMIT = 200;
 
-/** The newest tracked build per simulator, keyed by upper-cased UDID. */
+/** The newest local tracked build per simulator, keyed by upper-cased UDID. */
 export function latestBuildPerDevice(runs: readonly RunDestination[]): Map<string, number> {
   const newest = new Map<string, number>();
   for (const run of runs) {
+    if ((run.hostId ?? null) !== null) continue;
     const udid = udidFromDestination(run.destination);
     if (udid === null) continue;
     const seen = newest.get(udid);
@@ -178,13 +179,20 @@ export function toLiveStateDto(ctx: Ctx, state: LiveState): LiveStateDto {
 export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsStore()) {
   return {
     ...makeStillsHandlers(ctx),
-    async doctor({ refresh }: { refresh?: boolean }) {
+    async doctor({
+      refresh,
+      threadId,
+      projectId,
+    }: {
+      refresh?: boolean;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const preflight = refresh === true ? await ctx.refreshPreflight() : await ctx.preflight();
-      // A nav panel owns a route rather than a thread, so this is the default
-      // project's checkout. `scopeForThread` answers `null` when it cannot tell,
-      // and `null` here means "do not claim the checkout is elsewhere" — a
-      // refusal on a guess is worse than an attempt.
-      const scope = await ctx.scopeForThread(null);
+      // A nav panel owns a route rather than a thread, so omitting both hints
+      // resolves the default project's checkout. Passing `threadId`/`projectId`
+      // from a thread-scoped view checks that checkout's host instead.
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       return {
         probes: preflight.probes.map((probe) => ({
           id: probe.id,
@@ -216,7 +224,24 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         devices = result.devices;
         booted = result.bootedUdids;
       } catch {
-        return { device: null, booted: false, reason: null, because: null, alternatives: [] };
+        // Fall back to the tracker's cached booted simulator snapshot when a
+        // transient `simctl list` fails under load.
+        const cachedBooted = ctx.bootedSimulators?.() ?? [];
+        if (cachedBooted.length === 0) {
+          return { device: null, booted: false, reason: null, because: null, alternatives: [] };
+        }
+        devices = cachedBooted.map((sim) => ({
+          udid: sim.udid,
+          name: sim.name,
+          state: "Booted",
+          runtimeId: "",
+          osVersion: sim.os,
+          platform: /ipad/i.test(sim.name) ? "iPadOS" : "iOS",
+          family: /ipad/i.test(sim.name) ? "ipad" : "iphone",
+          isAvailable: true,
+          lastBootedAt: null,
+        }));
+        booted = cachedBooted.map((sim) => sim.udid);
       }
 
       const bootedSet = new Set(booted);
@@ -236,6 +261,8 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         runs: ctx.recentDestinations(RECENT_DESTINATION_LIMIT),
         threadId,
         projectId: (await ctx.scopeForInvocation({ threadId: threadId ?? undefined }))?.projectId ?? null,
+        // Local simulator picking must only consult builds targeting this Mac.
+        hostId: null,
         mirroring: live.device?.udid ?? null,
         // Ranked on the real `SimDevice` rows, not on reconstructed ones:
         // `pickDefaultDevice` sorts by OS version, model number and tier, and
@@ -407,18 +434,36 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
       return toLiveStateDto(ctx, ctx.live.state());
     },
 
-    async liveCapture({ label, settleMs }: { label?: string; settleMs?: number }) {
-      const result = await captureNow(ctx, label ?? null, settleMs);
+    async liveCapture({
+      label,
+      settleMs,
+      threadId,
+      projectId,
+    }: {
+      label?: string;
+      settleMs?: number;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const result = await captureNow(ctx, label ?? null, settleMs, { threadId, projectId });
       const frame = getFrame(ctx.db, result.frameId);
       if (frame === null) throw new Error("The capture was written but could not be read back.");
       ctx.publish("look");
       return { frame: toFrameDto(ctx.pluginId, frame), summary: result.summary };
     },
 
-    async liveFrames({ limit }: { limit?: number }) {
+    async liveFrames({
+      limit,
+      threadId,
+      projectId,
+    }: {
+      limit?: number;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const device = ctx.live.currentDevice();
       if (device === null) return { frames: [] };
-      const scope = await ctx.scopeForThread(null);
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       if (scope === null) return { frames: [] };
       const frames = recentCaptures(ctx.db, scope.scope.scopeKey, device.udid, limit ?? 12);
       return { frames: frames.map((frame) => toFrameDto(ctx.pluginId, frame)) };
@@ -537,6 +582,7 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
  */
 export interface CaptureNowOptions {
   threadId?: string | null;
+  projectId?: string | null;
   udid?: string | null;
   signal?: AbortSignal;
 }
@@ -572,7 +618,9 @@ export async function captureNow(
   if (device === null) throw new Error("No simulator is running.");
   const address = ctx.live.address();
   if (address === null) throw new Error("The capture host is not running.");
-  const scope = await ctx.scopeForThread(options?.threadId ?? null);
+  const scope = await ctx.scopeForInvocation(
+    cleanScopeHints({ threadId: options?.threadId, projectId: options?.projectId }),
+  );
   if (scope === null) {
     throw new Error("Xcode Simulators could not work out which project this is.");
   }

@@ -538,14 +538,22 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   /**
    * The host id of the machine running bb, resolved once.
    *
-   * The `Host` DTO carries no "this is the server's own host" flag, so it is
-   * derived by writing a nonce file under the plugin's own data directory and
-   * asking each host whether that exact absolute path exists. Cached in kv, so
-   * it survives a reload.
+   * Prefers `bb.sdk.system.config().primaryHostId` (zero disk writes, zero
+   * remote path probes), falling back to the legacy nonce-file probe only when
+   * `system.config` is unavailable or returns null.
    */
   let serverHostId: string | null = null;
   const resolveHostId = async (): Promise<string | null> => {
     if (serverHostId !== null) return serverHostId;
+    try {
+      const primary = (await bb.sdk.system.config()).primaryHostId ?? null;
+      if (primary !== null) {
+        serverHostId = primary;
+        return serverHostId;
+      }
+    } catch {
+      // Older bb hosts or test harnesses without `system.config` fall back below.
+    }
     const hosts = await bb.sdk.hosts.list();
     serverHostId = await resolveServerHostId({
       pluginDataDir: dataDir,
@@ -586,6 +594,29 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   bb.events.on("thread.idle", ({ thread }) => rememberThread(thread));
   bb.events.on("thread.archived", ({ thread }) => forgetThread(thread));
   bb.events.on("thread.deleted", ({ thread }) => forgetThread(thread));
+  bb.events.on("experimental_host.deleted", () => {
+    if (disposed) return;
+    scopeCache.clear();
+    publish("look");
+  });
+
+  const unsubscribeRealtime: Array<() => void> = [];
+  for (const event of ["host:changed", "project:changed", "environment:changed"] as const) {
+    try {
+      const unsub = bb.sdk.subscribe({
+        event,
+        callback: () => {
+          if (disposed) return;
+          scopeCache.clear();
+          if (event === "project:changed") detection.clear();
+          publish("look");
+        },
+      });
+      if (typeof unsub === "function") unsubscribeRealtime.push(unsub);
+    } catch {
+      // Test harnesses that do not stub `bb.sdk.subscribe` stay functional.
+    }
+  }
 
   const linkRunToThread = (projectId: string, lookId: string): void => {
     const recent = lastActiveThread.get(projectId);
@@ -652,6 +683,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     scopeForInvocation,
     gitHead,
     recentDestinations: (limit) => host.recentDestinations(limit),
+    bootedSimulators: () => host.bootedSimulators(),
 
     rawSettings: () => settingsApi.get(),
 
@@ -1049,6 +1081,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   // ---------------------------------------------------------------------------
 
   bb.onDispose(() => {
+    for (const unsub of unsubscribeRealtime) unsub();
     flush.cancel();
     leases.releaseAll();
     queue.abortAll();

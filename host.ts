@@ -27,6 +27,8 @@ function hooksFor(context: HostContext): WorkerHooks {
       context.experimental_emitSignal("progress", { buildId, progress }),
     emitExited: (state) => context.experimental_emitSignal("exited", { state }),
     retainWorker: () => context.experimental_retainWorker(),
+    watchDir: (rootPath, onEvent) =>
+      context.experimental_watch({ rootPath, debounceMs: 50, maxWaitMs: 200 }, () => onEvent()),
   };
 }
 
@@ -59,19 +61,19 @@ export function createHostEntry(
     contract: hostContract,
     experimental_signals: hostSignals,
     handlers: {
-      validateBuild: (input, context) => buildsFor(context).validate(input),
-      startBuild: (input, context) => buildsFor(context).start(input, hooksFor(context)),
+      validateBuild: (input, context) => buildsFor(context).validate(input, context.signal),
+      startBuild: (input, context) => buildsFor(context).start(input, hooksFor(context), context.signal),
       buildStates: async ({ buildIds }, context) => ({
-        states: await buildsFor(context).states(buildIds, hooksFor(context)),
+        states: await buildsFor(context).states(buildIds, hooksFor(context), context.signal),
       }),
-      summarize: ({ buildId }, context) => buildsFor(context).summarize(buildId),
-      stop: ({ buildId, graceMs }, context) => buildsFor(context).stop(buildId, graceMs),
-      prune: (retention, context) => buildsFor(context).prune(retention),
-      probe: (_input, context) => watchFor(context).probe(now()),
-      discoverRoots: (input, context) => watchFor(context).discoverRoots(input),
-      readManifests: (input, context) => watchFor(context).readManifests(input),
-      inspectBundles: (input, context) => watchFor(context).inspectBundles(input),
-      summarizeBundle: ({ path }, context) => watchFor(context).summarizeBundle(path),
+      summarize: ({ buildId }, context) => buildsFor(context).summarize(buildId, context.signal),
+      stop: ({ buildId, graceMs }, context) => buildsFor(context).stop(buildId, graceMs, context.signal),
+      prune: (retention, context) => buildsFor(context).prune(retention, context.signal),
+      probe: (_input, context) => watchFor(context).probe(now(), context.signal),
+      discoverRoots: (input, context) => watchFor(context).discoverRoots(input, context.signal),
+      readManifests: (input, context) => watchFor(context).readManifests(input, context.signal),
+      inspectBundles: (input, context) => watchFor(context).inspectBundles(input, context.signal),
+      summarizeBundle: ({ path }, context) => watchFor(context).summarizeBundle(path, context.signal),
     },
     // Stops watching only. Builds carry on through a worker stop by design.
     dispose: async () => {

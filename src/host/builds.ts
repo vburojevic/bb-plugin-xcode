@@ -232,6 +232,7 @@ export interface WorkerHooks {
   emitProgress(buildId: string, progress: BuildProgress): Promise<void>;
   emitExited(state: BuildState): Promise<void>;
   retainWorker(): { dispose(): Promise<void> };
+  watchDir?(rootPath: string, onEvent: () => void): Promise<{ dispose(): Promise<void> }>;
 }
 
 export interface HostBuildsDeps {
@@ -241,8 +242,8 @@ export interface HostBuildsDeps {
   kill?: (pid: number, signal: NodeJS.Signals) => void;
   /** The binary the wrapper actually runs; tests point it at a fake. */
   xcodebuildBinary?: string;
-  findTool?: (name: string) => Promise<string | null>;
-  xcresult?: (tool: string, args: readonly string[]) => Promise<unknown | null>;
+  findTool?: (name: string, signal?: AbortSignal) => Promise<string | null>;
+  xcresult?: (tool: string, args: readonly string[], signal?: AbortSignal) => Promise<unknown | null>;
   /** Stream tail cadence. */
   pollMs?: number;
   /** Minimum gap between progress signals for one build. */
@@ -257,6 +258,7 @@ interface Watch {
   record: BuildRecord;
   progress: StreamProgress;
   stopped: boolean;
+  wake: () => void;
   done: Promise<void>;
 }
 
@@ -313,17 +315,21 @@ export class HostBuilds {
    * remote checkout does not exist, and a lexical check would let a symlink in
    * the checkout point a build anywhere on the Mac.
    */
-  async validate(request: BuildRequest): Promise<
-    { ok: true; workingDir: string } | { ok: false; message: string }
-  > {
+  async validate(
+    request: BuildRequest,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; workingDir: string } | { ok: false; message: string }> {
+    throwIfAborted(signal);
     if (request.argv[0] !== XCODEBUILD) {
       return { ok: false, message: "Only xcodebuild may be run as a tracked build." };
     }
     try {
       const workingDir = await confinedBuildCwd(request.root, request.cwd);
+      throwIfAborted(signal);
       await validateBuildArguments(request.argv, request.root, workingDir);
       return { ok: true, workingDir };
     } catch (error) {
+      if (signal?.aborted) throw abortError(signal);
       return { ok: false, message: messageOf(error) };
     }
   }
@@ -335,27 +341,39 @@ export class HostBuilds {
    * under it. The server records the run before it asks, so a start whose
    * reply was lost is recovered by id rather than started again.
    */
-  start(request: StartRequest, hooks: WorkerHooks): Promise<StartBuildResult> {
+  start(
+    request: StartRequest,
+    hooks: WorkerHooks,
+    signal?: AbortSignal,
+  ): Promise<StartBuildResult> {
+    throwIfAborted(signal);
     const pending = this.pendingStarts.get(request.buildId);
     if (pending) return pending;
-    const attempt = this.startOnce(request, hooks).finally(() => {
+    const attempt = this.startOnce(request, hooks, signal).finally(() => {
       this.pendingStarts.delete(request.buildId);
     });
     this.pendingStarts.set(request.buildId, attempt);
     return attempt;
   }
 
-  private async startOnce(request: StartRequest, hooks: WorkerHooks): Promise<StartBuildResult> {
+  private async startOnce(
+    request: StartRequest,
+    hooks: WorkerHooks,
+    signal?: AbortSignal,
+  ): Promise<StartBuildResult> {
+    throwIfAborted(signal);
     const { buildId } = request;
     await this.adoptAll(hooks);
+    throwIfAborted(signal);
     const existing = await this.recordFor(buildId, hooks);
     if (existing) return { ok: true, buildId, ...startedOf(existing) };
     if (await exists(join(this.dirFor(buildId), LAUNCH_FILE))) {
       // Launched, but not yet confirmed: starting it again would run it twice.
       throw new Error(`Build ${buildId} is still launching on this Mac.`);
     }
-    const checked = await this.validate(request);
+    const checked = await this.validate(request, signal);
     if (!checked.ok) return checked;
+    throwIfAborted(signal);
 
     if (!this.claimSlot(buildId)) {
       return {
@@ -582,10 +600,18 @@ export class HostBuilds {
 
   // ----------------------------------------------------------------- state
 
-  async states(buildIds: readonly string[], hooks: WorkerHooks): Promise<BuildState[]> {
+  async states(
+    buildIds: readonly string[],
+    hooks: WorkerHooks,
+    signal?: AbortSignal,
+  ): Promise<BuildState[]> {
+    throwIfAborted(signal);
     await this.adoptAll(hooks);
     const out: BuildState[] = [];
-    for (const buildId of buildIds) out.push(await this.stateOf(buildId, hooks));
+    for (const buildId of buildIds) {
+      throwIfAborted(signal);
+      out.push(await this.stateOf(buildId, hooks));
+    }
     return out;
   }
 
@@ -751,6 +777,7 @@ export class HostBuilds {
       record,
       progress: emptyProgress(),
       stopped: false,
+      wake: () => undefined,
       done: Promise.resolve(),
     };
     this.watches.set(record.buildId, entry);
@@ -787,6 +814,53 @@ export class HostBuilds {
     let lastEmitAt = 0;
     let lastLivenessAt = this.now();
     let emitted = toWire(entry.progress);
+
+    let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+    let wakeResolve: (() => void) | null = null;
+    let pendingWake = false;
+    const wake = (): void => {
+      pendingWake = true;
+      if (wakeResolve !== null) {
+        const resolve = wakeResolve;
+        wakeResolve = null;
+        if (wakeTimer !== null) {
+          clearTimeout(wakeTimer);
+          wakeTimer = null;
+        }
+        resolve();
+      }
+    };
+    entry.wake = wake;
+
+    const waitOrWake = (ms: number): Promise<void> => {
+      if (pendingWake || entry.stopped || this.disposed) {
+        pendingWake = false;
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        wakeResolve = resolve;
+        wakeTimer = setTimeout(() => {
+          wakeTimer = null;
+          wakeResolve = null;
+          pendingWake = false;
+          resolve();
+        }, ms);
+        wakeTimer.unref?.();
+      });
+    };
+
+    let watchSub: { dispose(): Promise<void> } | null = null;
+    if (hooks.watchDir) {
+      try {
+        watchSub = await hooks.watchDir(this.dirFor(record.buildId), wake);
+      } catch (error) {
+        this.deps.log?.(`watch fallback for ${record.buildId}: ${messageOf(error)}`);
+      }
+    }
+    const fallbackWaitMs =
+      watchSub !== null && this.deps.pollMs === undefined
+        ? Math.min(livenessMs, 2_000)
+        : pollMs;
 
     const emitIfChanged = async (force: boolean): Promise<void> => {
       const wire = toWire(entry.progress);
@@ -826,17 +900,29 @@ export class HostBuilds {
             .catch(() => undefined);
           return;
         }
-        await delay(pollMs);
+        await waitOrWake(fallbackWaitMs);
       }
     } finally {
+      if (wakeTimer !== null) {
+        clearTimeout(wakeTimer);
+        wakeTimer = null;
+      }
+      wakeResolve = null;
+      await watchSub?.dispose().catch(() => undefined);
       await reader.close();
     }
   }
 
   // ------------------------------------------------------------------ stop
 
-  async stop(buildId: string, graceMs?: number): Promise<{ stopped: boolean; message: string }> {
+  async stop(
+    buildId: string,
+    graceMs?: number,
+    signal?: AbortSignal,
+  ): Promise<{ stopped: boolean; message: string }> {
+    throwIfAborted(signal);
     const record = await this.recordFor(buildId, null);
+    throwIfAborted(signal);
     if (record === null) return { stopped: false, message: "No such build on this Mac." };
     if (await this.readExit(record)) {
       return { stopped: false, message: `Build ${buildId} has already finished.` };
@@ -850,7 +936,8 @@ export class HostBuilds {
     if (live === "gone") {
       return { stopped: false, message: `Build ${buildId} is no longer running.` };
     }
-    await this.launched(record);
+    await this.launched(record, signal);
+    throwIfAborted(signal);
     if (await this.readExit(record)) {
       return { stopped: false, message: `Build ${buildId} has already finished.` };
     }
@@ -894,11 +981,11 @@ export class HostBuilds {
    * and that pid no longer carries the wrapper's marker. Bounded: past
    * `LAUNCH_WAIT_MS` the signal goes anyway.
    */
-  private async launched(record: BuildRecord): Promise<void> {
+  private async launched(record: BuildRecord, signal?: AbortSignal): Promise<void> {
     // Still at its gate: the wrapper's trap is set and nothing has forked.
     if (!(await exists(record.readyPath))) return;
     const deadline = this.now() + LAUNCH_WAIT_MS;
-    while (this.now() < deadline) {
+    while (this.now() < deadline && !signal?.aborted) {
       const childPid = await readPid(record.pidPath);
       if (childPid !== null) {
         const identity = await this.probe(childPid);
@@ -936,8 +1023,10 @@ export class HostBuilds {
 
   // ------------------------------------------------------------- summarize
 
-  async summarize(buildId: string): Promise<SummarizeResult> {
+  async summarize(buildId: string, signal?: AbortSignal): Promise<SummarizeResult> {
+    throwIfAborted(signal);
     const record = await this.recordFor(buildId, null);
+    throwIfAborted(signal);
     if (record === null) return { status: "unavailable", reason: "No such build on this Mac." };
     const exited = (await this.readExit(record)) !== null;
     const finalized = await stat(join(record.bundlePath, "Info.plist"))
@@ -953,25 +1042,32 @@ export class HostBuilds {
         : { status: "unavailable", reason: "The build is gone and left no finished bundle." };
     }
 
-    const tool = await (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool"));
+    throwIfAborted(signal);
+    const tool = await (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool", signal));
+    if (signal?.aborted) {
+      if (!tool) this.tool = null;
+      throw abortError(signal);
+    }
     if (!tool) {
       this.tool = null; // Xcode may be selected later; ask again next time.
       return { status: "unavailable", reason: "xcresulttool was not found on this Mac." };
     }
     const query = this.deps.xcresult ?? xcresultJson;
     const [rawBuild, rawSummary] = await Promise.all([
-      query(tool, ["get", "build-results", "--path", record.bundlePath]),
-      query(tool, ["get", "test-results", "summary", "--path", record.bundlePath]),
+      query(tool, ["get", "build-results", "--path", record.bundlePath], signal),
+      query(tool, ["get", "test-results", "summary", "--path", record.bundlePath], signal),
     ]);
+    throwIfAborted(signal);
     const build = parseBuildResults(rawBuild);
     const summary = parseTestSummary(rawSummary);
     if (!build && !summary) return { status: "unparseable" };
     const tests =
       summary && summary.total > 0
         ? parseTestNodes(
-            await query(tool, ["get", "test-results", "tests", "--path", record.bundlePath]),
+            await query(tool, ["get", "test-results", "tests", "--path", record.bundlePath], signal),
           )
         : [];
+    throwIfAborted(signal);
     return boundSummary(record.bundlePath, build, summary, tests);
   }
 
@@ -984,12 +1080,15 @@ export class HostBuilds {
    */
   async prune(
     retention: { maxAgeMs: number; maxTotalBytes: number },
+    signal?: AbortSignal,
   ): Promise<{ removed: number; bytesFreed: number; bytesRetained: number; remaining: number }> {
+    throwIfAborted(signal);
     const now = this.now();
     const result = { removed: 0, bytesFreed: 0, bytesRetained: 0, remaining: 0 };
     const surviving: Array<{ buildId: string; dir: string; settledAt: number; size: number }> = [];
     const records = await this.listRecords(null);
     for (const record of records) {
+      throwIfAborted(signal);
       if (this.watches.has(record.buildId)) continue;
       const exit = await this.readExit(record);
       const dir = this.dirFor(record.buildId);
@@ -1067,7 +1166,10 @@ export class HostBuilds {
     for (const timer of this.escalationTimers) clearTimeout(timer);
     this.escalationTimers.clear();
     const pending = [...this.watches.values()];
-    for (const entry of pending) entry.stopped = true;
+    for (const entry of pending) {
+      entry.stopped = true;
+      entry.wake();
+    }
     await Promise.all(pending.map((entry) => entry.done));
     const lease = this.lease;
     this.lease = null;
@@ -1118,6 +1220,17 @@ export class HostBuilds {
 /** A wrapper is spawned and held at its gate, but `ps` has not confirmed it. */
 class UnconfirmedLaunch extends Error {
   override readonly name = "UnconfirmedLaunch";
+}
+
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
 }
 
 /** Incremental reader for a growing NDJSON stream file. */

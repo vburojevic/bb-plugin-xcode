@@ -92,19 +92,42 @@ export class ScopeSync {
     this.resolvedAt.delete(threadId);
   }
 
+  /** Drop every tracked scope on a deleted host so remote watchers stop promptly. */
+  removeHost(hostId: string): number {
+    let removed = 0;
+    for (const scope of this.scopes.list()) {
+      if (scope.hostId !== hostId) continue;
+      this.scopes.remove(scope.threadId);
+      this.resolvedAt.delete(scope.threadId);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  /** Clear the TTL cache for threads attached to an environment so they re-resolve now. */
+  invalidateEnvironment(environmentId: string): Array<{ threadId: string; active: boolean }> {
+    const affected: Array<{ threadId: string; active: boolean }> = [];
+    for (const scope of this.scopes.list()) {
+      if (scope.environmentId !== environmentId) continue;
+      this.resolvedAt.delete(scope.threadId);
+      affected.push({ threadId: scope.threadId, active: scope.active });
+    }
+    return affected;
+  }
+
   /** Resolve a thread's checkout through bb, honouring the TTLs above. */
   async refresh(threadId: string, active: boolean): Promise<ThreadScope | null> {
     const existing = this.inFlight.get(threadId);
     if (existing) return existing;
     const now = this.now();
-    const last = this.resolvedAt.get(threadId) ?? 0;
+    const last = this.resolvedAt.get(threadId);
     const known = this.scopes.get(threadId);
     // Within the throttle window, answer from the registry. A hit is trusted
     // for the full TTL; a miss is retried far sooner, because "no checkout
     // yet" and "no checkout ever" look identical here and only one of them
     // stays true. The long TTL exists so an env-less side chat does not cost
     // two SDK calls per event.
-    if (now - last < (known ? SCOPE_TTL_MS : SCOPE_MISS_TTL_MS)) return known;
+    if (last !== undefined && now - last < (known ? SCOPE_TTL_MS : SCOPE_MISS_TTL_MS)) return known;
     if (this.resolvedAt.size > MAX_TRACKED_THREADS) this.resolvedAt.clear();
     this.resolvedAt.set(threadId, now);
     const work = this.refreshOnce(threadId, active).finally(() => {

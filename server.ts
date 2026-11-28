@@ -350,6 +350,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   // Late-bound: the watcher needs the host client, created further down.
   let remoteWatchRef: RemoteWatch | null = null;
+  let remoteWatchSignal: AbortSignal | null = null;
   const activitiesOn = (hostId: string) => remoteWatchRef?.activitiesOn(hostId) ?? [];
   const dto = new DtoMapper(store, engine, collector, machineName, activitiesOn);
 
@@ -378,23 +379,62 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     onChanged: publishSoon,
   });
 
-  const unsubscribeThreadChanges = bb.sdk.subscribe({
-    event: "thread:changed",
-    callback(event) {
-      if (
-        disposed ||
-        !event.id ||
-        !(
-          event.metadata?.eventTypes?.includes(
-            "item/backgroundTask/completed",
-          ) || event.metadata?.backgroundActivityChanged
-        )
-      ) {
-        return;
-      }
-      detach(() => threadSync.reconcile(event.id!));
-    },
-  });
+  const unsubscribeRealtime = [
+    bb.sdk.subscribe({
+      event: "thread:changed",
+      callback(event) {
+        if (
+          disposed ||
+          !event.id ||
+          !(
+            event.metadata?.eventTypes?.includes(
+              "item/backgroundTask/completed",
+            ) || event.metadata?.backgroundActivityChanged
+          )
+        ) {
+          return;
+        }
+        detach(() => threadSync.reconcile(event.id!));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "host:changed",
+      callback() {
+        if (disposed) return;
+        hostsAt = 0;
+        detach(async () => {
+          await listHosts();
+          if (disposed) return;
+          if (remoteWatchRef && remoteWatchSignal && !remoteWatchSignal.aborted) {
+            remoteWatchRef.reconcile(remoteWatchSignal);
+          }
+          publishSoon();
+        }, (error) => log.debug(`host refresh failed: ${String(error)}`));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "project:changed",
+      callback() {
+        if (disposed) return;
+        detach(async () => {
+          await collector.refreshProjects(Date.now(), detachRuns.signal);
+          if (!disposed) publishSoon();
+        }, (error) => log.debug(`project refresh failed: ${String(error)}`));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "environment:changed",
+      callback(event) {
+        if (disposed || !event.id) return;
+        const affected = scopeSync.invalidateEnvironment(event.id);
+        for (const entry of affected) {
+          detach(async () => {
+            if (!disposed) await scopeSync.refresh(entry.threadId, entry.active);
+          });
+        }
+      },
+    }),
+  ];
 
   // Backfill recent verdict-less runs, including cards already rendered in an
   // existing thread before this event consumer was installed.
@@ -448,6 +488,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.events.on("thread.deleted", ({ thread }) => {
     scopeSync.remove(thread.id);
     threadSync.forget(thread.id);
+  });
+  bb.events.on("experimental_host.deleted", ({ host }) => {
+    if (disposed) return;
+    hosts = hosts.filter((entry) => entry.id !== host.id);
+    hostsAt = 0;
+    scopeSync.removeHost(host.id);
+    if (remoteWatchRef && remoteWatchSignal && !remoteWatchSignal.aborted) {
+      remoteWatchRef.reconcile(remoteWatchSignal);
+    }
+    publishSoon();
   });
 
   // -------------------------------------------------------------- shim state
@@ -718,6 +768,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           startedAt: run.startedAt,
           threadId: run.threadId,
           projectId: run.projectId,
+          hostId: run.hostId,
         })),
     });
   } catch (error) {
@@ -859,6 +910,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    */
   bb.background.service("remote-watch", {
     async start(signal) {
+      remoteWatchSignal = signal;
       try {
         while (!signal.aborted) {
           try {
@@ -873,6 +925,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           await sleep(REMOTE_WATCH_RECONCILE_MS, signal);
         }
       } finally {
+        remoteWatchSignal = null;
         await remoteWatch.stop();
       }
     },
@@ -1015,7 +1068,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     // Order matters: flip the flag before detaching, so anything the tail
     // loop has already queued finds `disposed` true when it lands.
     log.debug("xcode tracker disposed");
-    unsubscribeThreadChanges();
+    for (const unsubscribe of unsubscribeRealtime) unsubscribe();
     for (const unsubscribe of unsubscribeHost) unsubscribe();
     disposed = true;
     // Releases anyone waiting on a remote build. The builds themselves keep

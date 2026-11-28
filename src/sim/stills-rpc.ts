@@ -9,7 +9,7 @@
 import { join } from "node:path";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import type { Ctx, ThreadScope } from "./context.js";
+import { cleanScopeHints, type Ctx, type ThreadScope } from "./context.js";
 import { deviceKey, previewIdentity, type Look, type VerdictStatus } from "./model.js";
 import {
   addLookBytes,
@@ -77,16 +77,6 @@ function emptySummary() {
   };
 }
 
-function cleanScopeHints(hints: {
-  threadId?: string | null;
-  projectId?: string | null;
-}): { threadId?: string; projectId?: string } {
-  return {
-    ...(typeof hints.threadId === "string" && hints.threadId !== "" ? { threadId: hints.threadId } : {}),
-    ...(typeof hints.projectId === "string" && hints.projectId !== "" ? { projectId: hints.projectId } : {}),
-  };
-}
-
 function makeLookFrameLookup(db: Ctx["db"]) {
   const cache = new Map<string, Map<string, ReturnType<typeof listFrames>[number]>>();
   return (lookId: string) => {
@@ -145,7 +135,15 @@ export function makeStillsHandlers(ctx: Ctx) {
       }
     },
 
-    async stillsLatest({ lookId }: { lookId?: string }) {
+    async stillsLatest({
+      lookId,
+      threadId,
+      projectId,
+    }: {
+      lookId?: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       // An explicit id is not scope-filtered: it came from a directive in a
       // message in this user's own bb, and a record that refuses to render
       // because you have since switched project is not a record.
@@ -153,14 +151,24 @@ export function makeStillsHandlers(ctx: Ctx) {
         const look = getLook(ctx.db, lookId);
         return look === null ? emptySummary() : summarizeLook(ctx, look);
       }
-      const scope = await ctx.scopeForThread(null);
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       if (scope === null) return emptySummary();
       const look = latestLook(ctx.db, scope.scope.scopeKey, "stills");
       return look === null ? emptySummary() : summarizeLook(ctx, look);
     },
 
-    async stillsIdentityHistory({ identity, limit }: { identity: string; limit?: number }) {
-      const scope = await ctx.scopeForThread(null);
+    async stillsIdentityHistory({
+      identity,
+      limit,
+      threadId,
+      projectId,
+    }: {
+      identity: string;
+      limit?: number;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       if (scope === null) return { identity, entries: [] };
       const history = identityHistory(ctx.db, scope.scope.scopeKey, identity, limit ?? 20);
       return {
@@ -220,8 +228,10 @@ export function makeStillsHandlers(ctx: Ctx) {
       return { ok: true };
     },
 
-    async baselineShow() {
-      const scope = await ctx.scopeForThread(null);
+    async baselineShow(
+      hints?: { threadId?: string | null; projectId?: string | null } | null,
+    ) {
+      const scope = await ctx.scopeForInvocation(cleanScopeHints(hints));
       if (scope === null) {
         return { lookId: null, setAt: null, setBy: null, commitSha: null, identityCount: 0 };
       }

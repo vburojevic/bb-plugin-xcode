@@ -63,8 +63,8 @@ export interface HostWatchDeps {
   observer?: ObserverDeps;
   /** Xcode's shared DerivedData directory on this Mac. */
   derivedDataDir?: string;
-  findTool?: (name: string) => Promise<string | null>;
-  xcresult?: (tool: string, args: readonly string[]) => Promise<unknown | null>;
+  findTool?: (name: string, signal?: AbortSignal) => Promise<string | null>;
+  xcresult?: (tool: string, args: readonly string[], signal?: AbortSignal) => Promise<unknown | null>;
 }
 
 export class HostWatch {
@@ -95,11 +95,17 @@ export class HostWatch {
    * printed nothing (it timed out under load) or a list over the reply cap
    * must be no answer, never "no builds".
    */
-  async probe(now: number): Promise<{ activities: WireActivity[]; services: ServicePresence[] }> {
+  async probe(
+    now: number,
+    signal?: AbortSignal,
+  ): Promise<{ activities: WireActivity[]; services: ServicePresence[] }> {
+    throwIfAborted(signal);
     const snapshot = await this.observer.snapshot(now);
+    throwIfAborted(signal);
     if (snapshot === null) throw new Error("ps gave no process list on this Mac");
     const activities: WireActivity[] = [];
     for (const activity of snapshot) {
+      throwIfAborted(signal);
       // A `-resultBundlePath` is relative to the build's own directory, which
       // only this Mac knows; the server stores what it is told as the path.
       const bundle = absoluteFrom(activity.resultBundlePath, activity.cwd);
@@ -117,12 +123,17 @@ export class HostWatch {
 
   // -------------------------------------------------------------- discovery
 
-  async discoverRoots(request: { projectPaths: readonly string[] }): Promise<DiscoverRootsReply> {
+  async discoverRoots(
+    request: { projectPaths: readonly string[] },
+    signal?: AbortSignal,
+  ): Promise<DiscoverRootsReply> {
+    throwIfAborted(signal);
     const roots: DiscoverRootsReply["roots"] = [];
     for (const path of await discoverDefaultRoots(this.deps.derivedDataDir ?? DEFAULT_DERIVED_DATA)) {
       roots.push({ path, via: "default", projectPath: null });
     }
     for (const projectPath of request.projectPaths) {
+      throwIfAborted(signal);
       if (!isCleanAbsolute(projectPath) || !(await isDirectory(projectPath))) continue;
       for (const path of await discoverProjectRoots(projectPath)) {
         roots.push({ path, via: "project-scan", projectPath });
@@ -133,13 +144,18 @@ export class HostWatch {
 
   // -------------------------------------------------------------- manifests
 
-  async readManifests(request: {
-    roots: ReadonlyArray<{ path: string; ifModifiedSince: number | null }>;
-    notBefore: number | null;
-  }): Promise<ManifestReadReply> {
+  async readManifests(
+    request: {
+      roots: ReadonlyArray<{ path: string; ifModifiedSince: number | null }>;
+      notBefore: number | null;
+    },
+    signal?: AbortSignal,
+  ): Promise<ManifestReadReply> {
+    throwIfAborted(signal);
     const out: ManifestReadReply["roots"] = [];
     let used = 0;
     for (const { path: root, ifModifiedSince } of request.roots) {
+      throwIfAborted(signal);
       if (!(await isDerivedRoot(root))) continue;
       const files = [];
       for (const domain of LOG_DOMAINS) {
@@ -201,18 +217,24 @@ export class HostWatch {
 
   // ---------------------------------------------------------------- bundles
 
-  async inspectBundles(request: {
-    roots: readonly string[];
-    paths: readonly string[];
-  }): Promise<InspectBundlesReply> {
+  async inspectBundles(
+    request: {
+      roots: readonly string[];
+      paths: readonly string[];
+    },
+    signal?: AbortSignal,
+  ): Promise<InspectBundlesReply> {
+    throwIfAborted(signal);
     const candidates = new Set<string>(await this.shimBundles());
     const observed = await this.observedBundles();
     for (const path of request.paths) {
+      throwIfAborted(signal);
       // A bundle a build here named but never wrote is still listed (as not
       // finalized): that is how a killed build is told from a slow one.
       if (observed.has(path) || (await this.mayRead(path))) candidates.add(path);
     }
     for (const root of request.roots) {
+      throwIfAborted(signal);
       if (!(await isDerivedRoot(root))) continue;
       for (const bundle of await findTestResultBundles(root)) candidates.add(bundle);
     }
@@ -220,6 +242,7 @@ export class HostWatch {
     const finalized: string[] = [];
     const CONCURRENCY = 32;
     for (let i = 0; i < listed.length; i += CONCURRENCY) {
+      throwIfAborted(signal);
       const slice = listed.slice(i, i + CONCURRENCY);
       const flags = await Promise.all(slice.map((bundle) => isFinalized(bundle)));
       for (let j = 0; j < slice.length; j += 1) {
@@ -229,17 +252,26 @@ export class HostWatch {
     return { candidates: listed, finalized };
   }
 
-  async summarizeBundle(path: string): Promise<SummarizeBundleResult> {
+  async summarizeBundle(path: string, signal?: AbortSignal): Promise<SummarizeBundleResult> {
+    throwIfAborted(signal);
     if (!(await this.mayRead(path))) {
       return { status: "refused", reason: "Not a result bundle a build on this Mac produced." };
     }
+    throwIfAborted(signal);
     if (!(await isFinalized(path))) return { status: "pending" };
-    const tool = await (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool"));
+    throwIfAborted(signal);
+    const tool = await (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool", signal));
+    if (signal?.aborted) {
+      if (!tool) this.tool = null;
+      throw abortError(signal);
+    }
     if (!tool) {
       this.tool = null; // Xcode may be selected later; ask again next time.
       return { status: "unavailable", reason: "xcresulttool was not found on this Mac." };
     }
-    const parsed = await parseBundleWith(tool, path, this.deps.xcresult ?? xcresultJson);
+    const query = this.deps.xcresult ?? xcresultJson;
+    const parsed = await parseBundleWith(tool, path, (t, args) => query(t, args, signal));
+    throwIfAborted(signal);
     if (parsed.status !== "ok") return { status: "unparseable" };
     return boundSummary(path, parsed.build, parsed.summary, parsed.tests);
   }
@@ -393,4 +425,15 @@ async function staysInside(path: string, base: string): Promise<boolean> {
     realpath(base).catch(() => null),
   ]);
   return realPath !== null && realBase !== null && realPath.startsWith(`${realBase}/`);
+}
+
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
 }

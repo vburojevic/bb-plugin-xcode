@@ -268,6 +268,81 @@ export function createRpcHandlers(deps: RpcDeps) {
       };
     },
 
+    threadStatuses({ threadIds }: { threadIds: string[] }) {
+      const unique = [...new Set(threadIds)].slice(0, 200);
+      const statuses: Record<
+        string,
+        {
+          runId: string;
+          status: Run["status"];
+          kind: Run["kind"];
+          scheme: string | null;
+          errorCount: number;
+          warningCount: number;
+          testFailed: number | null;
+          startedAt: number;
+        }
+      > = {};
+      if (unique.length === 0) return { statuses };
+
+      const summaryOf = (run: Run) => ({
+        runId: run.id,
+        status: run.status,
+        kind: run.kind,
+        scheme: run.scheme,
+        errorCount: run.errorCount,
+        warningCount: run.warningCount,
+        testFailed: run.testFailed,
+        startedAt: run.startedAt,
+      });
+
+      const byThread = new Map<string, Run[]>();
+      for (const run of store.listLatestRunsByThreads(unique, 5)) {
+        if (!run.threadId) continue;
+        const list = byThread.get(run.threadId);
+        if (list) list.push(run);
+        else byThread.set(run.threadId, [run]);
+      }
+
+      const unresolved = store.listUnresolved();
+      for (const threadId of unique) {
+        const runs = byThread.get(threadId) ?? [];
+        let active =
+          runs.find(
+            (run) =>
+              (run.status === "running" || run.status === "finishing") &&
+              !isNoiseRun(run) &&
+              !isEphemeralRun(run),
+          ) ?? null;
+        if (active === null && unresolved.length > 0) {
+          const scope = deps.scopeSync.get(threadId);
+          if (scope) {
+            const match = scopeFilter<Run>(scope);
+            active =
+              unresolved.find(
+                (run) => !isNoiseRun(run) && !isEphemeralRun(run) && match(run),
+              ) ?? null;
+          }
+        }
+        if (active !== null) {
+          statuses[threadId] = summaryOf(active);
+          continue;
+        }
+        const newestVerdict =
+          runs.find(
+            (run) =>
+              !isNoiseRun(run) &&
+              !isEphemeralRun(run) &&
+              VERDICT_STATUSES.has(run.status),
+          ) ?? null;
+        if (newestVerdict !== null && !deps.dismissedRuns.has(newestVerdict.id)) {
+          statuses[threadId] = summaryOf(newestVerdict);
+        }
+      }
+
+      return { statuses };
+    },
+
     async dismissRun({ runId }: { runId: string }) {
       deps.dismissedRuns.add(runId);
       await deps.persistDismissedRuns();

@@ -828,6 +828,32 @@ export class Store {
   }
 
   /**
+   * Top recent non-noise runs for a batch of thread ids, active runs first.
+   *
+   * Uses a single `json_each(?)` statement so sidebar status lookups stay one
+   * cached prepared query regardless of how many threads are visible.
+   */
+  listLatestRunsByThreads(threadIds: readonly string[], perThread = 5): Run[] {
+    const unique = [...new Set(threadIds.filter((id) => id.length > 0))].slice(0, 200);
+    if (unique.length === 0) return [];
+    const rows = this.sql(
+      `SELECT * FROM (
+         SELECT r.*, ROW_NUMBER() OVER (
+           PARTITION BY r.thread_id
+           ORDER BY CASE WHEN r.status IN ('running','finishing') THEN 0 ELSE 1 END,
+                    r.started_at DESC
+         ) AS rn
+         FROM run r
+         WHERE r.thread_id IN (SELECT value FROM json_each(?))
+           AND r.kind NOT IN ('package','index')
+       )
+       WHERE rn <= ?
+       ORDER BY started_at DESC`,
+    ).all(JSON.stringify(unique), perThread) as RunRowRaw[];
+    return rows.map(toRun);
+  }
+
+  /**
    * Is anything still running or awaiting a verdict?
    *
    * The probe asks this every tick, and it used to be answered by fetching

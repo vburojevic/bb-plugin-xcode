@@ -99,6 +99,8 @@ export interface Ctx {
    * simulator it means out loud.
    */
   recentDestinations(limit: number): readonly import("./pick.js").RunDestination[];
+  /** Cached booted simulators already observed by the build tracker's collector. */
+  bootedSimulators?(): ReadonlyArray<{ udid: string; name: string; os: string }>;
   /**
    * The machine the simulators run on, and every other enrolled machine.
    *
@@ -183,4 +185,16 @@ export function dataDirOf(db: Db): string {
 
 export function framesRootOf(db: Db): string {
   return join(dataDirOf(db), "frames");
+}
+
+/** Normalize optional/nullable scope hints for `scopeForInvocation`. */
+export function cleanScopeHints(hints?: {
+  threadId?: string | null;
+  projectId?: string | null;
+} | null): { threadId?: string; projectId?: string } {
+  if (!hints) return {};
+  return {
+    ...(typeof hints.threadId === "string" && hints.threadId !== "" ? { threadId: hints.threadId } : {}),
+    ...(typeof hints.projectId === "string" && hints.projectId !== "" ? { projectId: hints.projectId } : {}),
+  };
 }
