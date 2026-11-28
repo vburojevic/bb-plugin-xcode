@@ -100,18 +100,18 @@ export function ControlBar({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-56">
             <DropdownMenuItem
-              disabled={!live}
+              disabled={!live || busy}
               onSelect={() => onStep({ kind: "button", name: "siri" })}
             >
               Siri
               {/* Held for ~300ms in the injector: a tap is ignored. */}
               <span className="ml-auto text-xs text-muted-foreground">holds 300ms</span>
             </DropdownMenuItem>
-            <DropdownMenuItem disabled={!live} onSelect={() => onStep({ kind: "button", name: "lock" })}>
+            <DropdownMenuItem disabled={!live || busy} onSelect={() => onStep({ kind: "button", name: "lock" })}>
               Lock
             </DropdownMenuItem>
             <DropdownMenuItem
-              disabled={!live}
+              disabled={!live || busy}
               onSelect={() => onStep({ kind: "button", name: "swipe_home" })}
             >
               Swipe home
@@ -120,7 +120,7 @@ export function ControlBar({
             <DropdownMenuSeparator />
             <DropdownMenuLabel className="text-destructive">Ends this session</DropdownMenuLabel>
             <DropdownMenuItem
-              disabled={device === null}
+              disabled={device === null || busy}
               onSelect={() => {
                 // Shutdown is confirmed whenever it would end something, and the
                 // confirmation says what.
@@ -131,7 +131,7 @@ export function ControlBar({
               Shut down
             </DropdownMenuItem>
             <DropdownMenuItem
-              disabled={device === null}
+              disabled={device === null || busy}
               variant="destructive"
               onSelect={() => setErasing(true)}
             >
@@ -196,7 +196,7 @@ function Control({
           <Icon name={icon} className="size-3.5" />
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{hint === undefined ? label : `${label} — ${hint}`}</TooltipContent>
+      <TooltipContent>{hint === undefined ? label : `${label} (${hint})`}</TooltipContent>
     </Tooltip>
   );
 }

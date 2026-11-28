@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   contentRect,
+  crosshairStyle,
   keyStep,
   PINCH_INITIAL_SPREAD,
   PINCH_MAX_SPREAD,
@@ -191,5 +192,28 @@ describe("the trackpad pinch", () => {
     const fingers = pinchFingers({ x: 0.02, y: 0.98 }, 0.4);
     expect(fingers.x1).toBeGreaterThanOrEqual(0);
     expect(fingers.y2).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("keyboard crosshair positioning", () => {
+  it("positions the crosshair inside the letterboxed picture rather than the outer frame", () => {
+    const frameRect = { left: 10, top: 20, width: 1000, height: 800 };
+    const canvasRect = { left: 10, top: 20, width: 1000, height: 800 };
+    // 1:2 portrait device inside 1000x800 -> rendered picture is 400x800 centered at x=[300..700].
+    expect(crosshairStyle(frameRect, canvasRect, { width: 400, height: 800 }, { x: 0, y: 0.5 })).toEqual({
+      left: "300px",
+      top: "400px",
+    });
+    expect(crosshairStyle(frameRect, canvasRect, { width: 400, height: 800 }, { x: 1, y: 1 })).toEqual({
+      left: "700px",
+      top: "800px",
+    });
+  });
+
+  it("falls back to percentage coordinates before layout is measured", () => {
+    expect(crosshairStyle(null, null, null, { x: 0.5, y: 0.25 })).toEqual({
+      left: "50%",
+      top: "25%",
+    });
   });
 });

@@ -23,6 +23,7 @@ import { liveVeil, metaLine, TONE_CLASS } from "./copy";
 import type { Action } from "./copy";
 import {
   contentRect,
+  crosshairStyle,
   keyStep,
   PINCH_IDLE_END_MS,
   PINCH_INITIAL_SPREAD,
@@ -643,6 +644,8 @@ function LiveFrame({
         cancelAnimationFrame(acc.frame);
         acc.frame = 0;
       }
+      acc.dx = 0;
+      acc.dy = 0;
       endPinchRef.current();
     };
   }, [interactive]);
@@ -694,6 +697,26 @@ function LiveFrame({
     [crosshair, interactive, onStep],
   );
 
+  const hasCrosshair = crosshair !== null;
+  const [, setLayoutTick] = useState(0);
+  useEffect(() => {
+    const node = frameRef.current;
+    if (!hasCrosshair || node === null || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setLayoutTick((n) => n + 1));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasCrosshair]);
+
+  const crosshairPos =
+    crosshair === null
+      ? null
+      : crosshairStyle(
+          frameRef.current?.getBoundingClientRect() ?? null,
+          canvasRef.current?.getBoundingClientRect() ?? null,
+          screen,
+          crosshair,
+        );
+
   return (
     <div
       ref={frameRef}
@@ -726,11 +749,11 @@ function LiveFrame({
         />
       )}
 
-      {crosshair !== null ? (
+      {crosshairPos !== null ? (
         <span
           aria-hidden
           className="pointer-events-none absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-primary"
-          style={{ left: `${crosshair.x * 100}%`, top: `${crosshair.y * 100}%` }}
+          style={crosshairPos}
         />
       ) : null}
 

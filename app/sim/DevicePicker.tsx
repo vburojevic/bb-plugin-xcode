@@ -222,8 +222,8 @@ function DeviceRow({
           {booted ? (
             <span
               aria-hidden
-              className="size-1.5 shrink-0 rounded-full"
-              style={{ background: "light-dark(#16a34a, #4ade80)" }}
+              className="bbxs-tone bbxs-tone-live size-1.5 shrink-0 rounded-full"
+              style={{ backgroundColor: "var(--bbxs)" }}
             />
           ) : null}
           <span className={live ? "truncate font-medium" : "truncate"}>{device.name}</span>

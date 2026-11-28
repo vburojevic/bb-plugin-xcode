@@ -146,7 +146,9 @@ export function Onboarding({ plan, onApply, onChoose, busy }: OnboardingProps) {
       {applied !== null ? (
         <Alert>
           <AlertTitle>
-            {applied.length === 0 ? "Nothing was written" : `Wrote ${applied.length} file(s)`}
+            {applied.length === 0
+              ? "Nothing was written"
+              : `Wrote ${applied.length} file${applied.length === 1 ? "" : "s"}`}
           </AlertTitle>
           <AlertDescription>
             {applied.length === 0

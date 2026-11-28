@@ -69,7 +69,7 @@ export function StillsPanel({
   const lightboxRow = lightboxIndex >= 0 ? (zoomableRows[lightboxIndex] ?? null) : null;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="bbx-panel-container flex h-full min-h-0 flex-col">
       {/* Sticky, because it is the entire point of failure-first ordering. */}
       <div className="border-b px-4 py-3">
         <p className="text-sm font-medium text-balance">{summary.sentence}</p>
@@ -88,7 +88,12 @@ export function StillsPanel({
             {summary.progress?.total == null ? (
               // Indeterminate when the manifest gave no denominator, because a
               // determinate bar would be inventing one.
-              <div className="bbxs-comet h-1 w-full rounded-full" aria-label="Rendering" />
+              <div
+                role="progressbar"
+                aria-busy="true"
+                aria-label="Rendering previews"
+                className="bbxs-comet h-1 w-full rounded-full"
+              />
             ) : (
               <Progress
                 value={(summary.progress.done / Math.max(1, summary.progress.total)) * 100}
@@ -149,7 +154,7 @@ export function StillsPanel({
                   </Button>
                 ) : null}
               </SectionHeading>
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+              <div className="bbxs-stills-grid grid gap-3">
                 {visibleChanged.map((row) => (
                   <DiffTile
                     key={row.identity}

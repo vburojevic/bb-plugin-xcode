@@ -509,37 +509,49 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async liveInput({ step }: { step: Step }) {
-      const socket = ctx.live.requireSocket();
-      const result = await executeStep(socket, step, coordinatesOnly, {
-        pasteText: (text) => ctx.live.pasteText(text),
-      });
-      // A tap can move the foreground app, and the meta line under the frame
-      // claims to say which one is there.
-      if (step.kind === "tap" || step.kind === "button") {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const lease = ctx.leases.acquire(null);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const socket = ctx.live.requireSocket();
+        const result = await executeStep(socket, step, coordinatesOnly, {
+          pasteText: (text) => ctx.live.pasteText(text),
+        });
+        // A tap can move the foreground app, and the meta line under the frame
+        // claims to say which one is there.
+        if (step.kind === "tap" || step.kind === "button") {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { log: result.log, dropped: result.dropped };
+      } finally {
+        lease.release();
       }
-      return { log: result.log, dropped: result.dropped };
     },
 
     async liveTouch({ phase, x, y }: { phase: "begin" | "move" | "end"; x: number; y: number }) {
-      const ok = ctx.live.touch(phase, x, y);
-      // A finger coming up can move the foreground app, and the meta line
-      // claims to say which one is there. Once per gesture end — never per
-      // move, or the probe would run at display rate.
-      if (phase === "end") {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const lease = ctx.leases.acquire(null);
+      if (!lease.ok) return { ok: false };
+      try {
+        const ok = ctx.live.touch(phase, x, y);
+        // A finger coming up can move the foreground app, and the meta line
+        // claims to say which one is there. Once per gesture end — never per
+        // move, or the probe would run at display rate.
+        if (phase === "end") {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { ok };
+      } finally {
+        lease.release();
       }
-      return { ok };
     },
 
     async uiOptions() {
@@ -557,18 +569,24 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async liveStream({ events }: { events: LiveStreamEvent[] }) {
-      const ok = ctx.live.stream(events);
-      // Same probe, same discipline: once per batch that lifts a finger,
-      // never per move.
-      if (ok && events.some((event) => event.kind !== "scroll" && event.phase === "end")) {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const lease = ctx.leases.acquire(null);
+      if (!lease.ok) return { ok: false };
+      try {
+        const ok = ctx.live.stream(events);
+        // Same probe, same discipline: once per batch that lifts a finger,
+        // never per move.
+        if (ok && events.some((event) => event.kind !== "scroll" && event.phase === "end")) {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { ok };
+      } finally {
+        lease.release();
       }
-      return { ok };
     },
   };
 }

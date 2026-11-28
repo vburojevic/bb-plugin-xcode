@@ -14,6 +14,7 @@
  */
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { formatRatio } from "../../src/sim/format.js";
 import type { VerdictRow } from "./useStills";
 
@@ -25,14 +26,19 @@ export interface DiffTileProps {
 }
 
 export function DiffTile({ row, onOpenFilmstrip, onAccept, onZoom }: DiffTileProps) {
-  const [showingBase, setShowingBase] = useState(false);
-  const [brokenImgUrl, setBrokenImgUrl] = useState<string | null>(null);
+  const [heldBase, setHeldBase] = useState(false);
+  const [pinnedBase, setPinnedBase] = useState(false);
+  const [brokenHeadUrl, setBrokenHeadUrl] = useState<string | null>(null);
+  const [brokenBaseUrl, setBrokenBaseUrl] = useState<string | null>(null);
   const [brokenMaskUrl, setBrokenMaskUrl] = useState<string | null>(null);
   const frame = row.frame;
   const ratio = row.diffRatio;
-  const activeSrc =
-    frame === null ? null : ((showingBase ? row.baseUrl : null) ?? frame.thumbUrl ?? frame.url);
-  const imgBroken = activeSrc !== null && brokenImgUrl === activeSrc;
+  const headSrc = frame === null ? null : (frame.thumbUrl ?? frame.url);
+  const baseSrc = row.baseUrl;
+  const canCompare = row.status !== "layout-changed" && baseSrc !== null && headSrc !== null;
+  const showingBase = canCompare && (heldBase || pinnedBase);
+  const headBroken = headSrc !== null && brokenHeadUrl === headSrc;
+  const baseBroken = baseSrc !== null && brokenBaseUrl === baseSrc;
   const maskBroken = row.maskUrl !== null && brokenMaskUrl === row.maskUrl;
 
   return (
@@ -44,15 +50,31 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept, onZoom }: DiffTilePro
         </div>
       ) : (
         <div
-          className="relative"
-          // Press and hold to see the base. A crossfade rather than a swap,
-          // and an instant swap under reduced motion.
-          onPointerDown={() => setShowingBase(true)}
-          onPointerUp={() => setShowingBase(false)}
-          onPointerCancel={() => setShowingBase(false)}
-          onPointerLeave={() => setShowingBase(false)}
+          className="relative select-none"
+          tabIndex={canCompare ? 0 : undefined}
+          role={canCompare ? "button" : undefined}
+          aria-pressed={canCompare ? showingBase : undefined}
+          aria-label={
+            canCompare
+              ? `${row.displayName}: ${showingBase ? "showing before baseline" : "showing after change"}. Press Space or Enter to toggle.`
+              : undefined
+          }
+          // Press and hold on pointer, or toggle via keyboard/button, to crossfade to the base.
+          onPointerDown={() => {
+            if (canCompare) setHeldBase(true);
+          }}
+          onPointerUp={() => setHeldBase(false)}
+          onPointerCancel={() => setHeldBase(false)}
+          onPointerLeave={() => setHeldBase(false)}
+          onKeyDown={(event) => {
+            if (!canCompare) return;
+            if (event.key === " " || event.key === "Enter") {
+              event.preventDefault();
+              setPinnedBase((current) => !current);
+            }
+          }}
         >
-          {frame === null || activeSrc === null || imgBroken ? (
+          {frame === null || headSrc === null || headBroken ? (
             <div
               className="bbxs-skeleton w-full"
               style={{
@@ -63,24 +85,40 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept, onZoom }: DiffTilePro
           ) : (
             <>
               <img
-                src={activeSrc}
-                alt=""
+                src={headSrc}
+                alt={row.displayName}
                 loading="lazy"
-                onError={() => setBrokenImgUrl(activeSrc)}
-                className="bbxs-tile-crossfade block w-full"
+                onError={() => setBrokenHeadUrl(headSrc)}
+                className="block w-full"
                 style={{ aspectRatio: `${frame.width} / ${frame.height}` }}
               />
+              {baseSrc !== null && !baseBroken ? (
+                <img
+                  src={baseSrc}
+                  alt=""
+                  aria-hidden
+                  loading="lazy"
+                  onError={() => setBrokenBaseUrl(baseSrc)}
+                  className={cn(
+                    "bbxs-tile-crossfade pointer-events-none absolute inset-0 block size-full object-cover",
+                    showingBase ? "opacity-100" : "opacity-0",
+                  )}
+                />
+              ) : null}
               {/* Painted over the head frame, which is why odiff runs with
                   --diff-mask: its default output is the whole comparison image
                   with changed pixels tinted, and overlaying that renders a
                   washed-out second copy of the frame rather than a highlight. */}
-              {row.maskUrl !== null && !showingBase && !maskBroken ? (
+              {row.maskUrl !== null && !maskBroken ? (
                 <img
                   src={row.maskUrl}
                   alt=""
                   aria-hidden
                   onError={() => setBrokenMaskUrl(row.maskUrl)}
-                  className="bbxs-mask"
+                  className={cn(
+                    "bbxs-mask bbxs-tile-crossfade",
+                    showingBase ? "opacity-0" : undefined,
+                  )}
                 />
               ) : null}
             </>
@@ -102,7 +140,18 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept, onZoom }: DiffTilePro
         ) : null}
       </figcaption>
 
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-end gap-1 bg-gradient-to-t from-black/40 to-transparent p-1 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-wrap justify-end gap-1 bg-gradient-to-t from-black/45 to-transparent p-1 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
+        {canCompare ? (
+          <Button
+            size="sm"
+            variant={showingBase ? "default" : "secondary"}
+            className="h-6 px-2 text-[11px]"
+            aria-pressed={showingBase}
+            onClick={() => setPinnedBase((current) => !current)}
+          >
+            {showingBase ? "Before" : "After"}
+          </Button>
+        ) : null}
         {onZoom && frame !== null ? (
           <Button size="sm" variant="secondary" className="h-6 px-2 text-[11px]" onClick={onZoom}>
             Zoom

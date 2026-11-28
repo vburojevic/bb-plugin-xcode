@@ -6,7 +6,7 @@
  * seen forty times. Erasing a simulator throws away every app, every login and
  * every bit of state on it, and there is no undo.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -28,6 +28,7 @@ export interface EraseDialogProps {
 }
 
 export function EraseDialog({ open, deviceName, onOpenChange, onConfirm }: EraseDialogProps) {
+  const inputId = useId();
   const [typed, setTyped] = useState("");
 
   // Re-opening must not inherit the last attempt's confirmation.
@@ -40,33 +41,41 @@ export function EraseDialog({ open, deviceName, onOpenChange, onConfirm }: Erase
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Erase {deviceName}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Every app, login and setting on this simulator is deleted. It cannot be undone, and the
-            device shuts down while it happens.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
+        <form
+          className="space-y-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (matches) onConfirm();
+          }}
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle>Erase {deviceName}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Every app, login and setting on this simulator is deleted. It cannot be undone, and the
+              device shuts down while it happens.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
 
-        <div className="space-y-2">
-          <Label htmlFor="xcsim-erase-confirm">
-            Type <span className="font-medium text-foreground">{deviceName}</span> to confirm
-          </Label>
-          <Input
-            id="xcsim-erase-confirm"
-            value={typed}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setTyped(event.target.value)}
-          />
-        </div>
+          <div className="space-y-2">
+            <Label htmlFor={inputId}>
+              Type <span className="font-medium text-foreground">{deviceName}</span> to confirm
+            </Label>
+            <Input
+              id={inputId}
+              value={typed}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => setTyped(event.target.value)}
+            />
+          </div>
 
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <Button variant="destructive" disabled={!matches} onClick={onConfirm}>
-            Erase it
-          </Button>
-        </AlertDialogFooter>
+          <AlertDialogFooter>
+            <AlertDialogCancel type="button">Cancel</AlertDialogCancel>
+            <Button type="submit" variant="destructive" disabled={!matches}>
+              Erase it
+            </Button>
+          </AlertDialogFooter>
+        </form>
       </AlertDialogContent>
     </AlertDialog>
   );

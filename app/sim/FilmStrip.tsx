@@ -36,6 +36,8 @@ export function FilmStrip({ identity, onBack }: { identity: string; onBack: () =
 
   useEffect(() => {
     let alive = true;
+    setBrokenIds(new Set());
+    setLightboxIndex(null);
     void rpc
       .call("stillsIdentityHistory", { identity, threadId, projectId })
       .then((result) => {
@@ -78,7 +80,7 @@ export function FilmStrip({ identity, onBack }: { identity: string; onBack: () =
           </p>
         </div>
       ) : (
-        <ul className="bbxs-scroll flex min-h-0 flex-1 gap-3 p-4">
+        <ul className="bbxs-scroll-x flex min-h-0 flex-1 gap-3 p-4" aria-label={`History for ${name}`}>
           {entries.map((entry, index) => (
             <li key={entry.frame.id} className="w-40 shrink-0 space-y-1">
               {brokenIds.has(entry.frame.id) ? (

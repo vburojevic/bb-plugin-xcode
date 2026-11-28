@@ -269,7 +269,9 @@ function XcodePanelView({
               void rpc
                 .call("rescan")
                 .then((result) => {
-                  toast.success(`${result.rootCount} DerivedData root(s) tracked`);
+                  toast.success(
+                    `${result.rootCount} DerivedData root${result.rootCount === 1 ? "" : "s"} tracked`,
+                  );
                   refresh();
                 })
                 .catch(() => toast.error("Scan failed"))
