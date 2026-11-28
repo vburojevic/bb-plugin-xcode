@@ -25,6 +25,7 @@ export interface PrivateStreamRouteDeps {
 
 const UDID_PATTERN =
   /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+const PRESENCE_OPEN = new TextEncoder().encode(": ok\n\n");
 
 export function makePresenceRouteHandler(
   deps: PrivateStreamRouteDeps,
@@ -69,7 +70,14 @@ export function makePresenceRouteHandler(
       throw error;
     }
 
-    const body = new ReadableStream<Uint8Array>({ cancel: release });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        // Flush response headers immediately so fetch/proxies never stall
+        // waiting for the first byte of the presence stream.
+        controller.enqueue(PRESENCE_OPEN);
+      },
+      cancel: release,
+    });
     context.req.raw.signal?.addEventListener("abort", release, { once: true });
     return new Response(body, {
       status: 200,
@@ -95,6 +103,9 @@ export function makeStreamRouteHandler(
     if (address === null) return context.text("The capture host is not running.", 503);
     if (deps.currentDeviceUdid() !== udid) {
       return context.text("That simulator is not running.", 409);
+    }
+    if (context.req.raw.signal?.aborted === true) {
+      return context.text("Viewer disconnected.", 408);
     }
 
     const permit = limit.tryAcquire();

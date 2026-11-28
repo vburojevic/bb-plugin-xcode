@@ -363,7 +363,7 @@ describe("the child-side shared AVCC fanout", () => {
     expect(fanout.status("device-a")).toMatchObject({
       upstreamEncoders: 1,
       restarts: 1,
-      slowViewerDrops: 5,
+      slowViewerDrops: 3,
     });
     expect(kinds(healthy).at(-1)).toBe(5);
 
@@ -469,5 +469,45 @@ describe("the child-side shared AVCC fanout", () => {
     expect(kinds(joiner)).toEqual([5, 1, 2, 5]);
     expect(joiner.writes.map((packet) => header(packet).getUint32(12, false))).toEqual([2, 2, 2, 3]);
     expect(fanout.status("device-a")).toMatchObject({ generation: 3, restarts: 2 });
+  });
+
+  it("does not restart the encoder on transient backpressure when no packet was dropped", async () => {
+    const upstreams = makeUpstreams();
+    const fanout = new raw.SharedAvccFanout({ openUpstream: () => upstreams.open() });
+    const viewer = new ViewerResponse();
+    fanout.attach("aaaa1111-2222-3333-4444-555555555555", viewer);
+    await flush();
+
+    // A large keyframe returning write() === false is buffered in the socket
+    // send queue, not dropped; draining before the next frame must not restart.
+    upstreams.opened[0]!.write(v1Frame(1, AVCC_1));
+    await flush();
+    viewer.blockNext = true;
+    upstreams.opened[0]!.write(v1Frame(2, [0, 0, 0, 2, 0x65, 0x88]));
+    await flush();
+    viewer.emit("drain");
+    await flush();
+
+    expect(upstreams.opened).toHaveLength(1);
+    expect(fanout.status("AAAA1111-2222-3333-4444-555555555555")).toMatchObject({
+      viewers: 1,
+      upstreamEncoders: 1,
+      restarts: 0,
+      slowViewerDrops: 0,
+    });
+  });
+
+  it("normalizes UDID casing across attach and status lookups", async () => {
+    const upstreams = makeUpstreams();
+    const fanout = new raw.SharedAvccFanout({ openUpstream: () => upstreams.open() });
+    const a = new ViewerResponse();
+    const b = new ViewerResponse();
+    fanout.attach("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", a);
+    fanout.attach("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", b);
+    await flush();
+
+    expect(fanout.status("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").viewers).toBe(2);
+    expect(fanout.status("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE").viewers).toBe(2);
+    expect(upstreams.peak()).toBe(1);
   });
 });

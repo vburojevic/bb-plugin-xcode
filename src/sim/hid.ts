@@ -318,6 +318,8 @@ export type LiveStreamEvent =
  * move is to rebase and inject now rather than to freeze input.
  */
 export const MAX_LIVE_LAG_MS = 1500;
+/** Hard upper bound on queued live input events waiting for replay. */
+export const MAX_LIVE_QUEUE = 1024;
 
 /**
  * Where a live drag has to start to be the home gesture.
@@ -442,6 +444,8 @@ export class HidSocket {
     if (this.closed) return;
     this.closed = true;
     this.clearStuckTimer();
+    this.liveQueue.length = 0;
+    this.liveBase = null;
     // The finger is down on a socket that is gone. Nothing can lift it now, and
     // the device will stay wedged — say so rather than losing it.
     this.fingerDown = false;
@@ -457,6 +461,8 @@ export class HidSocket {
     if (this.fingerDown) this.liftFinger();
     this.closed = true;
     this.clearStuckTimer();
+    this.liveQueue.length = 0;
+    this.liveBase = null;
     try {
       this.socket?.close();
     } catch {
@@ -593,8 +599,37 @@ export class HidSocket {
   streamLive(events: readonly LiveStreamEvent[]): boolean {
     if (this.scriptedActive) return false;
     this.liveQueue.push(...events);
+    if (this.liveQueue.length > MAX_LIVE_QUEUE) this.capLiveQueue();
     if (!this.livePumping) void this.pumpLive();
     return true;
+  }
+
+  /** Keep the live replay queue bounded without dropping touch begin/end boundaries first. */
+  private capLiveQueue(): void {
+    while (this.liveQueue.length > MAX_LIVE_QUEUE) {
+      const before = this.liveQueue.length;
+      let parity = false;
+      this.liveQueue = this.liveQueue.filter((event) => {
+        const isMove = event.kind !== "scroll" && event.phase === "move";
+        if (!isMove) return true;
+        parity = !parity;
+        return parity;
+      });
+      if (this.liveQueue.length < before) continue;
+
+      const excess = this.liveQueue.length - MAX_LIVE_QUEUE;
+      let droppedScrolls = 0;
+      this.liveQueue = this.liveQueue.filter((event) => {
+        if (event.kind === "scroll" && droppedScrolls < excess) {
+          droppedScrolls += 1;
+          return false;
+        }
+        return true;
+      });
+      if (this.liveQueue.length < before) continue;
+
+      this.liveQueue.splice(0, this.liveQueue.length - MAX_LIVE_QUEUE);
+    }
   }
 
   /**
@@ -778,6 +813,7 @@ export class HidSocket {
         const steps = Math.max(1, Math.round(holdMs / 100));
         for (let i = 0; i < steps; i += 1) {
           await sleep(100);
+          this.armStuckTimer();
           touch("move", x, y);
         }
       });
@@ -797,6 +833,7 @@ export class HidSocket {
         for (let i = 1; i <= steps; i += 1) {
           const t = i / steps;
           await sleep(durationMs / steps);
+          this.armStuckTimer();
           // The last step is `to` exactly — interpolation drift
           // (0.19999999999999996) is a real coordinate on a 3× display.
           touch(
@@ -838,6 +875,7 @@ export class HidSocket {
         for (let i = 1; i <= steps; i += 1) {
           const t = i / steps;
           await sleep(durationMs / steps);
+          this.armStuckTimer();
           this.multiSend("move", ...at(fromSpread + (toSpread - fromSpread) * t));
         }
         this.multiSend("end", ...at(toSpread));
@@ -856,11 +894,38 @@ export class HidSocket {
   async type(text: string): Promise<{ dropped: string[] }> {
     const { strokes, dropped } = textToKeystrokes(text);
     for (const stroke of strokes) {
-      if (stroke.shift) this.send(encodeKey("down", KEY_LEFT_SHIFT));
-      this.send(encodeKey("down", stroke.usage));
-      await sleep(8);
-      this.send(encodeKey("up", stroke.usage));
-      if (stroke.shift) this.send(encodeKey("up", KEY_LEFT_SHIFT));
+      let shiftDown = false;
+      let keyDown = false;
+      try {
+        if (stroke.shift) {
+          this.send(encodeKey("down", KEY_LEFT_SHIFT));
+          shiftDown = true;
+        }
+        this.send(encodeKey("down", stroke.usage));
+        keyDown = true;
+        await sleep(8);
+        this.send(encodeKey("up", stroke.usage));
+        keyDown = false;
+        if (stroke.shift) {
+          this.send(encodeKey("up", KEY_LEFT_SHIFT));
+          shiftDown = false;
+        }
+      } finally {
+        if (keyDown) {
+          try {
+            this.send(encodeKey("up", stroke.usage));
+          } catch {
+            // Socket already gone.
+          }
+        }
+        if (shiftDown) {
+          try {
+            this.send(encodeKey("up", KEY_LEFT_SHIFT));
+          } catch {
+            // Socket already gone.
+          }
+        }
+      }
       await sleep(8);
     }
     return { dropped };
@@ -881,13 +946,36 @@ export class HidSocket {
    * shortcuts in any text field.
    */
   async pasteChord(): Promise<void> {
-    this.send(encodeKey("down", KEY_LEFT_GUI));
-    await sleep(8);
-    this.send(encodeKey("down", KEY_V));
-    await sleep(8);
-    this.send(encodeKey("up", KEY_V));
-    await sleep(8);
-    this.send(encodeKey("up", KEY_LEFT_GUI));
+    let guiDown = false;
+    let vDown = false;
+    try {
+      this.send(encodeKey("down", KEY_LEFT_GUI));
+      guiDown = true;
+      await sleep(8);
+      this.send(encodeKey("down", KEY_V));
+      vDown = true;
+      await sleep(8);
+      this.send(encodeKey("up", KEY_V));
+      vDown = false;
+      await sleep(8);
+      this.send(encodeKey("up", KEY_LEFT_GUI));
+      guiDown = false;
+    } finally {
+      if (vDown) {
+        try {
+          this.send(encodeKey("up", KEY_V));
+        } catch {
+          // Socket already gone.
+        }
+      }
+      if (guiDown) {
+        try {
+          this.send(encodeKey("up", KEY_LEFT_GUI));
+        } catch {
+          // Socket already gone.
+        }
+      }
+    }
   }
 
   button(name: ButtonName): void {

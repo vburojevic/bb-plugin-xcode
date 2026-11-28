@@ -72,6 +72,9 @@ export function createMjpegParser(): MjpegParser {
             }
             break;
           }
+          if (headerEnd > MAX_HEADER_BYTES) {
+            throw new MjpegParseError("multipart header exceeds 64 KiB");
+          }
           const header = ASCII.decode(queue.take(headerEnd));
           queue.discard(HEADER_END.length);
           const length = CONTENT_LENGTH.exec(header);

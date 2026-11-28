@@ -21,6 +21,10 @@ import { detach } from "./safe.js";
 export const VIEWER_IDLE_MS = 15_000;
 /** Two crashes inside this window is a pattern rather than a blip. */
 export const CRASH_WINDOW_MS = 60_000;
+/** Backoff delays before re-spawning the capture host after unexpected exits. */
+export const AUTO_RECONNECT_DELAYS_MS = [500, 2_000] as const;
+/** Stop auto-reconnecting once this many crashes occur inside `CRASH_WINDOW_MS`. */
+export const MAX_AUTO_RECONNECT_CRASHES = 3;
 /** After this long, "about twenty seconds" has stopped being true. */
 export const SLOW_BOOT_MS = 45_000;
 /**
@@ -106,6 +110,7 @@ export class LiveService {
   private session: Session | null = null;
   private viewers = 0;
   private viewerIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private crashTimestamps: number[] = [];
   private lastSimctlError: string | null = null;
   private generation = 0;
@@ -189,14 +194,24 @@ export class LiveService {
       this.session.hid = null;
       this.session.kind = "host-restarted";
       this.session.reason = null;
-      // Reconnect only while someone is watching; a crash with no viewer is a
-      // fact to remember, not work to do.
-      if (this.viewers > 0) {
+      this.clearReconnectTimer();
+      // Reconnect only while someone is watching, with backoff and a circuit
+      // breaker so a broken native addon cannot spin a tight fork loop.
+      if (this.viewers > 0 && this.crashTimestamps.length < MAX_AUTO_RECONNECT_CRASHES) {
         const udid = this.session.device.udid;
-        detach(
-          () => this.attach(udid),
-          (error) => this.deps.log("error", `could not reconnect after a capture host restart: ${describe(error)}`),
-        );
+        const delay =
+          AUTO_RECONNECT_DELAYS_MS[
+            Math.min(this.crashTimestamps.length - 1, AUTO_RECONNECT_DELAYS_MS.length - 1)
+          ]!;
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (this.disposed || this.viewers === 0 || this.session?.device.udid !== udid) return;
+          detach(
+            () => this.attach(udid),
+            (error) => this.deps.log("error", `could not reconnect after a capture host restart: ${describe(error)}`),
+          );
+        }, delay);
+        this.reconnectTimer.unref?.();
       }
     }
     this.deps.publish();
@@ -235,6 +250,11 @@ export class LiveService {
     this.viewerIdleTimer = null;
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
   private stopHost(): void {
     const child = this.child;
     this.child = null;
@@ -248,6 +268,7 @@ export class LiveService {
    */
   private async parkCapture(): Promise<void> {
     if (this.viewers > 0 || this.disposed) return;
+    this.clearReconnectTimer();
     const session = this.session;
     if (session !== null) {
       session.abort.abort();
@@ -283,10 +304,16 @@ export class LiveService {
     if (this.session !== null && this.session.device.udid !== device.udid) {
       await this.detachDevice();
     }
-    if (this.session?.device.udid === device.udid && this.session.kind === "streaming") {
+    if (
+      this.session?.device.udid === device.udid &&
+      !this.session.abort.signal.aborted &&
+      (this.session.kind === "booting" ||
+        (this.session.kind === "streaming" && this.child !== null && this.child.isAlive()))
+    ) {
       return this.state();
     }
 
+    this.clearReconnectTimer();
     const abort = new AbortController();
     this.session = {
       device,
@@ -344,20 +371,20 @@ export class LiveService {
       onClose: (reason) => this.handleSocketClose(udid, reason),
     });
     await socket.open();
-    if (this.session?.device.udid !== udid) {
+    if (this.session !== session || session.abort.signal.aborted) {
       socket.close();
       return;
     }
 
     this.generation += 1;
-    this.session.hid = socket;
+    session.hid = socket;
     // `0x82` is only pushed once a frame has arrived: `attachHidSocket` sends
     // the config frame `if (configFrame())`, and that returns null while the
     // size is still 0x0. So "we have a socket" does not mean "we have
     // dimensions", and "Waiting for the first frame" is a real state rather
     // than a loading state.
-    this.session.kind = socket.screen() === null ? "waiting-frame" : "streaming";
-    this.session.screen = socket.screen();
+    session.kind = socket.screen() === null ? "waiting-frame" : "streaming";
+    session.screen = socket.screen();
     this.deps.publish();
 
     detach(
@@ -517,6 +544,7 @@ export class LiveService {
   }
 
   async detachDevice(): Promise<void> {
+    this.clearReconnectTimer();
     const session = this.session;
     if (session === null) return;
     session.abort.abort();
@@ -798,6 +826,7 @@ export class LiveService {
     this.disposed = true;
     const starting = this.starting;
     this.clearViewerIdleTimer();
+    this.clearReconnectTimer();
     await this.detachDevice();
     this.stopHost();
     await starting?.catch(() => undefined);

@@ -53,10 +53,12 @@ export async function capture(input: CaptureInput): Promise<CaptureResult> {
   const settle = Math.min(MAX_SETTLE_MS, Math.max(0, input.settleMs ?? 0));
   if (settle > 0) await new Promise((resolve) => setTimeout(resolve, settle).unref?.());
 
-  // Ask what is on screen *before* grabbing, so the label describes the frame
-  // rather than whatever the device moved on to while we were writing it.
-  const foreground = await host.foregroundApp(input.address, input.device.udid);
-  const bytes = await host.grabFrame(input.address, input.device.udid);
+  // Ask what is on screen alongside taking the snapshot so both reflect the
+  // same instant without waiting on two sequential round trips.
+  const [foreground, bytes] = await Promise.all([
+    host.foregroundApp(input.address, input.device.udid),
+    host.snapshotJpeg(input.address, input.device.udid),
+  ]);
 
   const size = dimensions(bytes);
   if (size === null) {

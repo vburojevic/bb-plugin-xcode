@@ -65,7 +65,11 @@ async function start(
     write: (b: unknown) => boolean;
     end: (b?: unknown) => void;
   }, req: { url?: string; headers: Record<string, string | string[] | undefined> }) => void,
-  options: { internalKey?: string; upstreamHeadersTimeoutMs?: number } = {},
+  options: {
+    internalKey?: string;
+    upstreamHeadersTimeoutMs?: number;
+    snapshotJpeg?: (udid: string) => Promise<Buffer | null>;
+  } = {},
 ): Promise<Harness> {
   const reached: string[] = [];
   const middleware = ((
@@ -98,7 +102,11 @@ async function start(
     master: string,
     onError: (error: unknown) => void,
     key: string | null,
-    rawOptions: { internalKey?: string; upstreamHeadersTimeoutMs?: number },
+    rawOptions: {
+      internalKey?: string;
+      upstreamHeadersTimeoutMs?: number;
+      snapshotJpeg?: (udid: string) => Promise<Buffer | null>;
+    },
   ) => import("node:http").Server;
   const server = create(middleware, secret, () => {}, streamToken, options);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -214,6 +222,43 @@ describe("the allow list", () => {
       slowViewerDrops: 0,
       lastPacketAgeMs: null,
     });
+    expect(harness.reached).toEqual([]);
+  });
+
+  it("keeps snapshot.jpg master-header-only, normalizes UDID case, and bypasses middleware", async () => {
+    const streamKey = "v".repeat(43);
+    const seenUdids: string[] = [];
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+    const harness = await start(SECRET, streamKey, undefined, {
+      snapshotJpeg: async (udid) => {
+        seenUdids.push(udid);
+        return jpeg;
+      },
+    });
+    const capability = deriveStreamCapability(streamKey, UDID);
+    const lowerUdid = UDID.toLowerCase();
+
+    expect((await fetch(`${harness.base}/helper/${lowerUdid}/snapshot.jpg`)).status).toBe(401);
+    expect((await fetch(`${harness.base}/helper/${UDID}/snapshot.jpg?k=${capability}`)).status).toBe(401);
+
+    const ok = await fetch(`${harness.base}/helper/${lowerUdid}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("image/jpeg");
+    expect(Buffer.from(await ok.arrayBuffer())).toEqual(jpeg);
+    expect(seenUdids).toEqual([UDID.toUpperCase()]);
+    expect(harness.reached).toEqual([]);
+  });
+
+  it("returns 503 for snapshot.jpg when native capture is unavailable", async () => {
+    const harness = await start(SECRET, null, undefined, {
+      snapshotJpeg: async () => null,
+    });
+    const res = await fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(res.status).toBe(503);
     expect(harness.reached).toEqual([]);
   });
 

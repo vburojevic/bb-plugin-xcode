@@ -204,4 +204,57 @@ describe("the touch channel", () => {
     await tick();
     expect(batches.flat()).toEqual([{ kind: "scroll", dx: 0, dy: 0.2, t: 20 }]);
   });
+
+  it("still sends a recovery lift when end was queued before the in-flight begin failed", async () => {
+    const sent: StreamEvent[][] = [];
+    let failFirst = true;
+    const channel = new TouchChannel(async (events) => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("timeout");
+      }
+      sent.push(events);
+    });
+
+    channel.push(touch("begin", 0.3, 0.4, 0));
+    // Queued behind the in-flight begin; must not suppress the recovery lift.
+    channel.push(touch("end", 0.3, 0.4, 16));
+    await tick();
+    await tick();
+
+    expect(sent.flat()).toEqual([touch("end", 0.3, 0.4, 0)]);
+  });
+
+  it("sends a recovery lift when an end batch fails after begin succeeded", async () => {
+    const sent: StreamEvent[][] = [];
+    let attempts = 0;
+    const channel = new TouchChannel(async (events) => {
+      attempts += 1;
+      if (attempts === 2) throw new Error("transient drop");
+      sent.push(events);
+    });
+
+    channel.push(touch("begin", 0.2, 0.7, 0));
+    await tick();
+    channel.push(touch("end", 0.2, 0.7, 30));
+    await tick();
+    await tick();
+
+    expect(sent.flat()).toEqual([touch("begin", 0.2, 0.7, 0), touch("end", 0.2, 0.7, 30)]);
+  });
+
+  it("coalesces and bounds scroll floods when the link is backed up", async () => {
+    const transport = new GatedTransport();
+    const channel = new TouchChannel(transport.send);
+    channel.push({ kind: "scroll", dx: 0, dy: 1, x: 0.5, y: 0.5, t: 0 });
+    for (let i = 1; i <= MAX_BACKLOG + 100; i += 1) {
+      channel.push({ kind: "scroll", dx: 0, dy: 1, x: 0.5, y: 0.5, t: i });
+    }
+    expect(channel.pending).toBeLessThanOrEqual(MAX_BACKLOG);
+    await transport.drain();
+    const totalDy = transport.batches
+      .flat()
+      .reduce((sum, event) => sum + (event.kind === "scroll" ? event.dy : 0), 0);
+    expect(totalDy).toBe(MAX_BACKLOG + 101);
+  });
 });

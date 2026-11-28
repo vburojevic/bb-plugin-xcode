@@ -297,6 +297,12 @@ function sameBuffer(left, right) {
  * a slow response into an explicit decoder resync. Restarting is deliberately
  * the only keyframe request: published serve-sim exposes no force-IDR API.
  */
+const MAX_SESSIONS = 32;
+
+function sessionKey(udid) {
+  return typeof udid === "string" ? udid.toUpperCase() : String(udid);
+}
+
 export class SharedAvccFanout {
   constructor(options) {
     this.options = options;
@@ -308,6 +314,7 @@ export class SharedAvccFanout {
     const viewer = {
       response,
       blocked: false,
+      droppedWhileBlocked: false,
       waitingForSync: true,
       closed: false,
       onClose: null,
@@ -334,7 +341,7 @@ export class SharedAvccFanout {
   }
 
   status(udid) {
-    const state = this.sessions.get(udid);
+    const state = this.sessions.get(sessionKey(udid));
     if (state === undefined) {
       return {
         viewers: 0,
@@ -359,9 +366,11 @@ export class SharedAvccFanout {
   }
 
   stateFor(udid) {
-    const existing = this.sessions.get(udid);
+    const key = sessionKey(udid);
+    const existing = this.sessions.get(key);
     if (existing !== undefined) return existing;
     const state = {
+      key,
       udid,
       viewers: new Set(),
       upstream: null,
@@ -382,7 +391,7 @@ export class SharedAvccFanout {
       slowViewerDrops: 0,
       lastPacketAt: null,
     };
-    this.sessions.set(udid, state);
+    this.sessions.set(key, state);
     return state;
   }
 
@@ -477,6 +486,7 @@ export class SharedAvccFanout {
     try {
       frames = state.parser.push(chunk);
     } catch {
+      state.parser = createV1FrameParser();
       this.request(state, "restart");
       return;
     }
@@ -522,6 +532,8 @@ export class SharedAvccFanout {
     for (const viewer of state.viewers) {
       if (viewer.closed) continue;
       if (viewer.blocked) {
+        viewer.droppedWhileBlocked = true;
+        viewer.waitingForSync = true;
         state.slowViewerDrops += 1;
         continue;
       }
@@ -533,15 +545,21 @@ export class SharedAvccFanout {
         this.detach(state, viewer);
         continue;
       }
-      if (writable && kind === MEDIA_KIND_KEY) viewer.waitingForSync = false;
+      if (kind === MEDIA_KIND_KEY) viewer.waitingForSync = false;
       if (writable) continue;
-      state.slowViewerDrops += 1;
+      // `write() === false` means this packet was buffered in the socket send
+      // queue (common for large keyframes over Node's 16 KiB highWaterMark),
+      // not dropped. Only trigger an IDR restart on drain if a subsequent
+      // packet is actually dropped while the viewer stays blocked.
       viewer.blocked = true;
-      viewer.waitingForSync = true;
+      viewer.droppedWhileBlocked = false;
       viewer.onDrain = () => {
         viewer.onDrain = null;
         if (viewer.closed) return;
         viewer.blocked = false;
+        const dropped = viewer.droppedWhileBlocked;
+        viewer.droppedWhileBlocked = false;
+        if (!dropped) return;
         // Several slow viewers usually drain in different turns. They all
         // missed the same sync point, so one replacement encoder repairs the
         // cohort; another restart before its verified IDR is only churn.
@@ -571,6 +589,14 @@ export class SharedAvccFanout {
     state.upstream = null;
     upstream?.destroy();
     this.cancelOpening(state);
+    if (this.sessions.size > MAX_SESSIONS) {
+      for (const [key, entry] of this.sessions) {
+        if (entry.viewers.size === 0 && entry.upstream === null && !entry.opening) {
+          this.sessions.delete(key);
+          if (this.sessions.size <= MAX_SESSIONS) break;
+        }
+      }
+    }
   }
 
   async closeUpstream(state) {

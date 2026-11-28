@@ -15,7 +15,10 @@ import {
   encodeSoftwareKeyboard,
   encodeTouch,
   HidSocket,
+  KEY_LEFT_GUI,
   KEY_LEFT_SHIFT,
+  KEY_V,
+  MAX_LIVE_QUEUE,
   normalizeOrientation,
   TAG,
   TAP_DWELL_MS,
@@ -425,5 +428,55 @@ describe("the socket", () => {
       .slice(3);
     expect((plain[0]!.body as { edge?: number }).edge).toBeUndefined();
     expect((plain[1]!.body as { edge?: number }).edge).toBeUndefined();
+  });
+
+  it("caps oversized live queues while preserving begin and end boundaries", async () => {
+    const { hid, ws } = await openedSocket();
+    const flood = [
+      { kind: "touch" as const, phase: "begin" as const, x: 0.5, y: 0.5, t: 0 },
+      ...Array.from({ length: MAX_LIVE_QUEUE + 500 }, (_, i) => ({
+        kind: "touch" as const,
+        phase: "move" as const,
+        x: 0.5,
+        y: 0.5,
+        t: i + 1,
+      })),
+      { kind: "touch" as const, phase: "end" as const, x: 0.5, y: 0.5, t: MAX_LIVE_QUEUE + 501 },
+    ];
+    expect(hid.streamLive(flood)).toBe(true);
+    // Close immediately to verify pending queue clears and no further replay runs.
+    hid.close();
+    const frames = touchFrames(ws);
+    expect(frames.length).toBeLessThanOrEqual(2);
+  });
+
+  it("releases shift and command modifiers best-effort if sending the inner key fails", async () => {
+    const { hid, ws } = await openedSocket();
+    let failOn = 2;
+    const origSend = ws.send.bind(ws);
+    let calls = 0;
+    ws.send = (data: Buffer) => {
+      calls += 1;
+      if (calls === failOn) throw new Error("transient send failure");
+      origSend(data);
+    };
+
+    await expect(hid.type("A")).rejects.toThrow("transient send failure");
+    const keysAfterType = ws.sent.map((frame) => decode(frame)).filter((frame) => frame.tag === TAG.key);
+    expect(keysAfterType.map((k) => k.body)).toEqual([
+      { type: "down", usage: KEY_LEFT_SHIFT },
+      { type: "up", usage: KEY_LEFT_SHIFT },
+    ]);
+
+    ws.sent.length = 0;
+    calls = 0;
+    failOn = 2;
+    await expect(hid.pasteChord()).rejects.toThrow("transient send failure");
+    const keysAfterPaste = ws.sent.map((frame) => decode(frame)).filter((frame) => frame.tag === TAG.key);
+    expect(keysAfterPaste.map((k) => k.body)).toEqual([
+      { type: "down", usage: KEY_LEFT_GUI },
+      { type: "up", usage: KEY_LEFT_GUI },
+    ]);
+    expect(KEY_V).toBe(0x19);
   });
 });

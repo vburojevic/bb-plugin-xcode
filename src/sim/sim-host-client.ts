@@ -68,7 +68,13 @@ export function open(
             : { "content-type": "application/json", "content-length": String(payload.length) }),
         },
       },
-      resolve,
+      (response) => {
+        // `timeoutMs` bounds waiting for response headers; once headers arrive,
+        // clear the socket idle timer so long-lived static-screen streams do not
+        // get torn down after 5 seconds of quiet pixels.
+        req.setTimeout(0);
+        resolve(response);
+      },
     );
     if (options.timeoutMs !== undefined) {
       req.setTimeout(options.timeoutMs, () => {
@@ -92,24 +98,51 @@ export function open(
   });
 }
 
-async function readBody(response: IncomingMessage, limit = 8 * 1024 * 1024): Promise<string> {
+async function readBinaryBody(
+  response: IncomingMessage,
+  limit: number,
+  timeoutMs?: number,
+  path?: string,
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of response) {
-    const buffer = chunk as Buffer;
-    total += buffer.length;
-    if (total > limit) {
-      response.destroy();
-      throw new SimHostError("The capture host returned more than we are willing to read.", response.statusCode ?? null);
-    }
-    chunks.push(buffer);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (timeoutMs !== undefined) {
+    timer = setTimeout(() => {
+      response.destroy(
+        new SimHostError(`The capture host did not finish ${path ?? "the response"} in time.`, null),
+      );
+    }, timeoutMs);
+    timer.unref?.();
   }
-  return Buffer.concat(chunks).toString("utf8");
+  try {
+    for await (const chunk of response) {
+      const buffer = chunk as Buffer;
+      total += buffer.length;
+      if (total > limit) {
+        response.destroy();
+        throw new SimHostError("The capture host returned more than we are willing to read.", response.statusCode ?? null);
+      }
+      chunks.push(buffer);
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+async function readBody(
+  response: IncomingMessage,
+  limit = 8 * 1024 * 1024,
+  timeoutMs?: number,
+  path?: string,
+): Promise<string> {
+  return (await readBinaryBody(response, limit, timeoutMs, path)).toString("utf8");
 }
 
 async function json<T>(address: SimHostAddress, options: RequestOptions): Promise<T> {
   const response = await open(address, options);
-  const body = await readBody(response);
+  const body = await readBody(response, 8 * 1024 * 1024, options.timeoutMs, options.path);
   const status = response.statusCode ?? 0;
   if (status < 200 || status >= 300) {
     throw new SimHostError(body.trim() || `The capture host answered ${status}.`, status);
@@ -285,6 +318,36 @@ export function accessibility(
     timeoutMs: 20_000,
     signal,
   });
+}
+
+/**
+ * Capture a single JPEG frame directly from the native addon's on-demand
+ * `snapshot.jpg` route, avoiding spinning up an MJPEG encoder subscription.
+ * Falls back to `grabFrame` when the host does not expose or cannot fulfill
+ * the native snapshot route.
+ */
+export async function snapshotJpeg(
+  address: SimHostAddress,
+  udid: string,
+  timeoutMs = 10_000,
+): Promise<Buffer> {
+  try {
+    const path = `/helper/${udid}/snapshot.jpg`;
+    const response = await open(address, {
+      method: "GET",
+      path,
+      timeoutMs,
+    });
+    if ((response.statusCode ?? 0) === 200) {
+      const body = await readBinaryBody(response, MAX_JPEG_FRAME_BYTES, timeoutMs, path);
+      if (body.length > 0) return body;
+    } else {
+      response.destroy();
+    }
+  } catch {
+    // Fall back to grabbing one frame off the MJPEG stream below.
+  }
+  return grabFrame(address, udid, timeoutMs);
 }
 
 /**

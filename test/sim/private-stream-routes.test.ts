@@ -256,4 +256,32 @@ describe("the private stream route", () => {
     expect((await presence(badCtx)).status).toBe(404);
     expect((await stream(badCtx)).status).toBe(404);
   });
+
+  it("flushes initial presence bytes immediately and skips opening pre-aborted streams", async () => {
+    const presence = makePresenceRouteHandler(deps(), new ConnectionLimit(4));
+    const response = await presence(context());
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(new TextDecoder().decode(first.value)).toBe(": ok\n\n");
+    await reader.cancel();
+
+    let openCalls = 0;
+    const stream = makeStreamRouteHandler(
+      deps({
+        open: async () => {
+          openCalls += 1;
+          return upstream();
+        },
+      }),
+      new ConnectionLimit(1),
+    );
+    const aborted = new AbortController();
+    aborted.abort();
+    expect((await stream(context(aborted.signal))).status).toBe(408);
+    expect(openCalls).toBe(0);
+    const live = await stream(context());
+    expect(live.status).toBe(200);
+    await live.body?.cancel();
+  });
 });

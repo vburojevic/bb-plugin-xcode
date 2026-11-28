@@ -36,6 +36,30 @@ export const MAX_BATCH = 128;
  */
 export const MAX_BACKLOG = 512;
 
+interface ContactState {
+  contact: "touch" | "multi" | null;
+  lastTouch: { x: number; y: number; t: number } | null;
+  lastMulti: { x1: number; y1: number; x2: number; y2: number; t: number } | null;
+}
+
+function advanceContact(state: ContactState, batch: readonly StreamEvent[]): ContactState {
+  let contact = state.contact;
+  let lastTouch = state.lastTouch;
+  let lastMulti = state.lastMulti;
+  for (const event of batch) {
+    if (event.kind === "touch") {
+      lastTouch = { x: event.x, y: event.y, t: event.t };
+      if (event.phase === "begin") contact = "touch";
+      else if (event.phase === "end") contact = null;
+    } else if (event.kind === "multi") {
+      lastMulti = { x1: event.x1, y1: event.y1, x2: event.x2, y2: event.y2, t: event.t };
+      if (event.phase === "begin") contact = "multi";
+      else if (event.phase === "end") contact = null;
+    }
+  }
+  return { contact, lastTouch, lastMulti };
+}
+
 export class TouchChannel {
   private backlog: StreamEvent[] = [];
   private inFlight = false;
@@ -45,10 +69,13 @@ export class TouchChannel {
    * begin starts a fresh story. Scrolls are stateless and keep flowing.
    */
   private poisoned = false;
-  /** Where the current contact is, for the recovery lift. */
-  private lastTouch: { x: number; y: number; t: number } | null = null;
-  private lastMulti: { x1: number; y1: number; x2: number; y2: number; t: number } | null = null;
-  private contact: "touch" | "multi" | null = null;
+  /**
+   * Server-confirmed contact state before the currently in-flight batch.
+   * Tracking this at dispatch/confirm time rather than in `push()` ensures
+   * that a queued `end` sitting in `backlog` does not clear the contact before
+   * an in-flight `begin` fails, which would otherwise omit the recovery lift.
+   */
+  private serverState: ContactState = { contact: null, lastTouch: null, lastMulti: null };
 
   constructor(
     private readonly send: (events: StreamEvent[]) => Promise<unknown>,
@@ -62,15 +89,6 @@ export class TouchChannel {
       if (!startsFresh && event.kind !== "scroll") return;
       if (startsFresh) this.poisoned = false;
     }
-    if (event.kind === "touch") {
-      this.lastTouch = { x: event.x, y: event.y, t: event.t };
-      if (event.phase === "begin") this.contact = "touch";
-      if (event.phase === "end") this.contact = null;
-    } else if (event.kind === "multi") {
-      this.lastMulti = { x1: event.x1, y1: event.y1, x2: event.x2, y2: event.y2, t: event.t };
-      if (event.phase === "begin") this.contact = "multi";
-      if (event.phase === "end") this.contact = null;
-    }
     this.backlog.push(event);
     this.thin();
     if (!this.inFlight) void this.pump();
@@ -81,7 +99,10 @@ export class TouchChannel {
     return this.backlog.length;
   }
 
-  /** Drop every other move, never a boundary, until the backlog is sane. */
+  /**
+   * Drop every other move, coalesce adjacent scrolls, and cap excess scrolls
+   * when the link is far behind. Touch boundaries are never thinned.
+   */
   private thin(): void {
     if (this.backlog.length <= MAX_BACKLOG) return;
     let parity = false;
@@ -90,6 +111,37 @@ export class TouchChannel {
       if (!isMove) return true;
       parity = !parity;
       return parity;
+    });
+    if (this.backlog.length <= MAX_BACKLOG) return;
+
+    // Coalesce adjacent scrolls so wheel floods on a dead link stay bounded.
+    const merged: StreamEvent[] = [];
+    for (const event of this.backlog) {
+      const prev = merged.at(-1);
+      if (event.kind === "scroll" && prev !== undefined && prev.kind === "scroll") {
+        merged[merged.length - 1] = {
+          kind: "scroll",
+          dx: prev.dx + event.dx,
+          dy: prev.dy + event.dy,
+          ...(event.x === undefined ? {} : { x: event.x }),
+          ...(event.y === undefined ? {} : { y: event.y }),
+          t: event.t,
+        };
+      } else {
+        merged.push(event);
+      }
+    }
+    this.backlog = merged;
+    if (this.backlog.length <= MAX_BACKLOG) return;
+
+    const excess = this.backlog.length - MAX_BACKLOG;
+    let droppedScrolls = 0;
+    this.backlog = this.backlog.filter((event) => {
+      if (event.kind === "scroll" && droppedScrolls < excess) {
+        droppedScrolls += 1;
+        return false;
+      }
+      return true;
     });
   }
 
@@ -102,8 +154,11 @@ export class TouchChannel {
       let recovering = false;
       while (this.backlog.length > 0) {
         const batch = this.backlog.splice(0, MAX_BATCH);
+        const beforeBatch = this.serverState;
+        const afterBatch = advanceContact(beforeBatch, batch);
         try {
           await this.send(batch);
+          this.serverState = afterBatch;
           recovering = false;
         } catch {
           // The batch may or may not have reached the device — an HTTP error
@@ -116,7 +171,14 @@ export class TouchChannel {
           // of dead input.
           this.poisoned = true;
           if (!recovering) this.onError?.();
-          const lift: StreamEvent | null = recovering ? null : this.recoveryLift();
+          const lift: StreamEvent | null = recovering
+            ? null
+            : this.recoveryLift(beforeBatch, afterBatch);
+          this.serverState = {
+            contact: null,
+            lastTouch: afterBatch.lastTouch,
+            lastMulti: afterBatch.lastMulti,
+          };
           // Anything already queued from a *fresh* gesture survives: scrolls,
           // and everything from the first new begin onward. Moves before that
           // begin belonged to the gesture that just died.
@@ -137,15 +199,17 @@ export class TouchChannel {
     }
   }
 
-  /** The end frame for whatever contact is down, and the book closed on it. */
-  private recoveryLift(): StreamEvent | null {
-    const lift: StreamEvent | null =
-      this.contact === "multi" && this.lastMulti !== null
-        ? { kind: "multi", phase: "end", ...this.lastMulti }
-        : this.contact === "touch" && this.lastTouch !== null
-          ? { kind: "touch", phase: "end", ...this.lastTouch }
-          : null;
-    this.contact = null;
-    return lift;
+  /** The end frame for whatever contact may still be down on the server. */
+  private recoveryLift(beforeBatch: ContactState, afterBatch: ContactState): StreamEvent | null {
+    const activeContact = afterBatch.contact ?? beforeBatch.contact;
+    if (activeContact === "multi") {
+      const point = afterBatch.lastMulti ?? beforeBatch.lastMulti;
+      return point === null ? null : { kind: "multi", phase: "end", ...point };
+    }
+    if (activeContact === "touch") {
+      const point = afterBatch.lastTouch ?? beforeBatch.lastTouch;
+      return point === null ? null : { kind: "touch", phase: "end", ...point };
+    }
+    return null;
   }
 }
