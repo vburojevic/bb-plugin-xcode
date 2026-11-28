@@ -170,6 +170,22 @@ export function toSubPath(repoRoot: string | null, projectPath: string | null): 
   return segments[segments.length - 1] ?? "";
 }
 
+/**
+ * Build a scope for a checkout that lives on another host, without executing
+ * `git` against the server host's local filesystem.
+ */
+export function remoteScope(input: ScopeInput): Scope {
+  const repoKey = `proj:${input.projectId}`;
+  const subPath = toSubPath(input.checkoutPath, input.projectPath);
+  return {
+    scopeKey: composeScopeKey(repoKey, subPath),
+    repoKey,
+    repoKeySource: "project",
+    subPath,
+    checkoutPath: input.checkoutPath,
+  };
+}
+
 export async function resolveScope(input: ScopeInput): Promise<Scope> {
   const origin = await gitOriginUrl(input.checkoutPath);
 

@@ -30,6 +30,7 @@ export interface CaptureInput {
   label: string | null;
   /** Milliseconds to wait before grabbing, so an animation can land. */
   settleMs?: number;
+  signal?: AbortSignal;
   now: () => number;
 }
 
@@ -50,14 +51,35 @@ export interface CaptureResult {
 export const MAX_SETTLE_MS = 5000;
 
 export async function capture(input: CaptureInput): Promise<CaptureResult> {
+  if (input.signal?.aborted) throw new Error("Capture aborted.");
   const settle = Math.min(MAX_SETTLE_MS, Math.max(0, input.settleMs ?? 0));
-  if (settle > 0) await new Promise((resolve) => setTimeout(resolve, settle).unref?.());
+  if (settle > 0) {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(new Error("Capture aborted."));
+      };
+      const timer = setTimeout(() => {
+        input.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, settle);
+      timer.unref?.();
+      if (input.signal !== undefined) {
+        if (input.signal.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+  if (input.signal?.aborted) throw new Error("Capture aborted.");
 
   // Ask what is on screen alongside taking the snapshot so both reflect the
   // same instant without waiting on two sequential round trips.
   const [foreground, bytes] = await Promise.all([
-    host.foregroundApp(input.address, input.device.udid),
-    host.snapshotJpeg(input.address, input.device.udid),
+    host.foregroundApp(input.address, input.device.udid, input.signal),
+    host.snapshotJpeg(input.address, input.device.udid, 10_000, input.signal),
   ]);
 
   const size = dimensions(bytes);

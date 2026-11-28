@@ -14,10 +14,10 @@
  */
 
 
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginCliCommand } from "@get-bb/plugin-sdk";
 
 import { XCODE_CHANNEL } from "./src/channel";
-import { CLI_COMMANDS, createCli } from "./src/cli";
+import { buildMergedCli, createCli } from "./src/cli";
 import { rpcContract } from "./src/contract";
 import { Collector, type CollectorProject } from "./src/collector";
 import { DtoMapper } from "./src/dto";
@@ -30,8 +30,7 @@ import { pruneShimBundles, isShimInstalled } from "./src/shim";
 import { safely, detach } from "./src/safe";
 import { MIGRATIONS, Store, type Db } from "./src/store";
 import { dataDirOf } from "./src/sim/context";
-import { installSimulators, type SimulatorCliRun } from "./src/sim/wire";
-import { CLI_COMMANDS as SIM_VERBS } from "./src/sim/cli";
+import { installSimulators } from "./src/sim/wire";
 import { hostContract, hostSignals } from "./src/host/contract";
 import { createLauncher, type HostSummary } from "./src/launcher";
 import { RemoteBuilds } from "./src/remote";
@@ -71,23 +70,6 @@ const DISCOVER_EVERY_MS = 10 * 60_000;
 const HOST_ID_RETRY_MS = 30_000;
 
 const OPPORTUNISTIC_PRUNE_MS = 6 * 3_600_000;
-
-/**
- * The simulator verbs, as one entry.
- *
- * bb validates command names against `[a-z0-9-]+`, so `sim devices` cannot be
- * registered as a name — and registering twenty `sim-<verb>` entries would bury
- * the tracker's own six in `bb xcode --help`. One line advertises the prefix,
- * and `bb xcode sim` with no arguments prints the verb list that
- * `src/sim/cli.ts` already writes for itself.
- */
-const SIMULATOR_CLI_COMMANDS = [
-  {
-    name: "sim",
-    summary: "Look at, and touch, an iOS simulator",
-    usage: `bb xcode sim <verb>  (${SIM_VERBS.map((command) => command.name).join(", ")})`,
-  },
-];
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
@@ -368,6 +350,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   // Late-bound: the watcher needs the host client, created further down.
   let remoteWatchRef: RemoteWatch | null = null;
+  let remoteWatchSignal: AbortSignal | null = null;
   const activitiesOn = (hostId: string) => remoteWatchRef?.activitiesOn(hostId) ?? [];
   const dto = new DtoMapper(store, engine, collector, machineName, activitiesOn);
 
@@ -396,23 +379,62 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     onChanged: publishSoon,
   });
 
-  const unsubscribeThreadChanges = bb.sdk.subscribe({
-    event: "thread:changed",
-    callback(event) {
-      if (
-        disposed ||
-        !event.id ||
-        !(
-          event.metadata?.eventTypes?.includes(
-            "item/backgroundTask/completed",
-          ) || event.metadata?.backgroundActivityChanged
-        )
-      ) {
-        return;
-      }
-      detach(() => threadSync.reconcile(event.id!));
-    },
-  });
+  const unsubscribeRealtime = [
+    bb.sdk.subscribe({
+      event: "thread:changed",
+      callback(event) {
+        if (
+          disposed ||
+          !event.id ||
+          !(
+            event.metadata?.eventTypes?.includes(
+              "item/backgroundTask/completed",
+            ) || event.metadata?.backgroundActivityChanged
+          )
+        ) {
+          return;
+        }
+        detach(() => threadSync.reconcile(event.id!));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "host:changed",
+      callback() {
+        if (disposed) return;
+        hostsAt = 0;
+        detach(async () => {
+          await listHosts();
+          if (disposed) return;
+          if (remoteWatchRef && remoteWatchSignal && !remoteWatchSignal.aborted) {
+            remoteWatchRef.reconcile(remoteWatchSignal);
+          }
+          publishSoon();
+        }, (error) => log.debug(`host refresh failed: ${String(error)}`));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "project:changed",
+      callback() {
+        if (disposed) return;
+        detach(async () => {
+          await collector.refreshProjects(Date.now(), detachRuns.signal);
+          if (!disposed) publishSoon();
+        }, (error) => log.debug(`project refresh failed: ${String(error)}`));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "environment:changed",
+      callback(event) {
+        if (disposed || !event.id) return;
+        const affected = scopeSync.invalidateEnvironment(event.id);
+        for (const entry of affected) {
+          detach(async () => {
+            if (!disposed) await scopeSync.refresh(entry.threadId, entry.active);
+          });
+        }
+      },
+    }),
+  ];
 
   // Backfill recent verdict-less runs, including cards already rendered in an
   // existing thread before this event consumer was installed.
@@ -467,6 +489,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     scopeSync.remove(thread.id);
     threadSync.forget(thread.id);
   });
+  bb.events.on("experimental_host.deleted", ({ host }) => {
+    if (disposed) return;
+    hosts = hosts.filter((entry) => entry.id !== host.id);
+    hostsAt = 0;
+    scopeSync.removeHost(host.id);
+    if (remoteWatchRef && remoteWatchSignal && !remoteWatchSignal.aborted) {
+      remoteWatchRef.reconcile(remoteWatchSignal);
+    }
+    publishSoon();
+  });
 
   // -------------------------------------------------------------- shim state
 
@@ -497,9 +529,13 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return shimInstalled ?? false;
   };
 
-  // Warm both caches off the handler path. Overview answers optimistically
+  // Warm caches off the handler path. Overview answers optimistically
   // until these land; the publish corrects any panel that asked too early.
   shimInstalledCached();
+  detach(async () => {
+    const resolved = await resolveHostId().catch(() => null);
+    if (!disposed && resolved !== null) publishSoon();
+  });
   detach(async () => {
     const available = await collector.isXcodeAvailable();
     if (disposed) return;
@@ -690,6 +726,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       publishSoon,
       detach: (work) => detach(work),
       showThreadActivity: () => current.showThreadActivity,
+      serverHostIdSync: () => serverHostId,
     }),
   );
 
@@ -706,14 +743,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * plugin is for — a Mac with no simulator runtimes, or a `serve-sim` addon
    * that will not load, must not stop builds from being tracked.
    */
-  let simulatorCli: SimulatorCliRun | null = null;
+  const simCli: { commands: Record<string, PluginCliCommand> | null } = { commands: null };
   let simulatorInstructions: string | null = null;
   try {
     await installSimulators(bb, {
       db,
       settings,
-      mountCli: (run) => {
-        simulatorCli = run;
+      mountCli: (_run, commands) => {
+        simCli.commands = commands ?? null;
       },
       contributeInstructions: (text) => {
         simulatorInstructions = text;
@@ -736,6 +773,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           startedAt: run.startedAt,
           threadId: run.threadId,
           projectId: run.projectId,
+          hostId: run.hostId,
         })),
     });
   } catch (error) {
@@ -877,6 +915,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    */
   bb.background.service("remote-watch", {
     async start(signal) {
+      remoteWatchSignal = signal;
       try {
         while (!signal.aborted) {
           try {
@@ -891,6 +930,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           await sleep(REMOTE_WATCH_RECONCILE_MS, signal);
         }
       } finally {
+        remoteWatchSignal = null;
         await remoteWatch.stop();
       }
     },
@@ -963,27 +1003,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   // ------------------------------------------------------------------- CLI
 
-  bb.cli.register({
-    name: "xcode",
-    summary: "Track Xcode builds and tests, and drive the simulators they run on",
-    commands: [...CLI_COMMANDS, ...SIMULATOR_CLI_COMMANDS],
-    run: (argv, ctx) => {
-      // `bb xcode sim <verb>` — one `cli.register` per plugin, so the
-      // simulator verbs hang off this dispatch rather than owning `bb sims`.
-      // They keep their own argv from the verb onwards, so every parser in
-      // `src/sim/cli.ts` is untouched by living one level deeper.
-      if (argv[0] === "sim" || argv[0] === "sims") {
-        if (simulatorCli === null) {
-          return {
-            exitCode: 1,
-            stderr: "Simulators are not available on this server.\n",
-          };
-        }
-        return simulatorCli(argv.slice(1), ctx);
-      }
-      return cli.dispatch([...argv], ctx);
-    },
-  });
+  bb.cli.register(buildMergedCli(cli.commands, simCli.commands));
 
   // ----------------------------------------------------------- agent tools
 
@@ -1021,7 +1041,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     // Order matters: flip the flag before detaching, so anything the tail
     // loop has already queued finds `disposed` true when it lands.
     log.debug("xcode tracker disposed");
-    unsubscribeThreadChanges();
+    for (const unsubscribe of unsubscribeRealtime) unsubscribe();
     for (const unsubscribe of unsubscribeHost) unsubscribe();
     disposed = true;
     // Releases anyone waiting on a remote build. The builds themselves keep

@@ -281,12 +281,14 @@ export interface ForegroundApp {
 export async function foregroundApp(
   address: SimHostAddress,
   udid: string,
+  signal?: AbortSignal,
 ): Promise<ForegroundApp> {
   try {
     const raw = await json<{ bundleId?: unknown; pid?: unknown }>(address, {
       method: "GET",
       path: `/helper/${udid}/foreground`,
       timeoutMs: 5000,
+      signal,
     });
     return {
       bundleId: typeof raw.bundleId === "string" && raw.bundleId !== "" ? raw.bundleId : null,
@@ -330,13 +332,16 @@ export async function snapshotJpeg(
   address: SimHostAddress,
   udid: string,
   timeoutMs = 10_000,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
+  if (signal?.aborted) throw new SimHostError("Capture aborted.", null);
   try {
     const path = `/helper/${udid}/snapshot.jpg`;
     const response = await open(address, {
       method: "GET",
       path,
       timeoutMs,
+      signal,
     });
     if ((response.statusCode ?? 0) === 200) {
       const body = await readBinaryBody(response, MAX_JPEG_FRAME_BYTES, timeoutMs, path);
@@ -344,10 +349,11 @@ export async function snapshotJpeg(
     } else {
       response.destroy();
     }
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     // Fall back to grabbing one frame off the MJPEG stream below.
   }
-  return grabFrame(address, udid, timeoutMs);
+  return grabFrame(address, udid, timeoutMs, signal);
 }
 
 /**
@@ -361,16 +367,23 @@ export async function grabFrame(
   address: SimHostAddress,
   udid: string,
   timeoutMs = 15_000,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const response = await open(address, {
     method: "GET",
     path: `/helper/${udid}/stream.mjpeg`,
     timeoutMs,
+    signal,
   });
   const status = response.statusCode ?? 0;
   if (status !== 200) {
     response.destroy();
     throw new SimHostError(`The simulator's stream answered ${status}.`, status);
+  }
+
+  if (signal?.aborted) {
+    response.destroy();
+    throw new SimHostError("Capture aborted.", null);
   }
 
   return new Promise<Buffer>((resolve, reject) => {
@@ -380,15 +393,21 @@ export async function grabFrame(
     let bodyBytes = 0;
     let settled = false;
     let timer: ReturnType<typeof setTimeout>;
+    const onAbort = (): void => {
+      finish(new SimHostError("Capture aborted.", null));
+    };
 
     const finish = (result: Buffer | Error): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       response.destroy();
       if (result instanceof Error) reject(result);
       else resolve(result);
     };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     const consumeBody = (chunk: Buffer): void => {
       if (expected === null || settled) return;
@@ -440,6 +459,9 @@ export async function grabFrame(
     });
     response.on("end", () => {
       finish(new SimHostError("The simulator's stream ended before a frame arrived.", null));
+    });
+    response.on("close", () => {
+      finish(new SimHostError("The simulator's stream closed before a frame arrived.", null));
     });
   });
 }

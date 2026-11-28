@@ -68,7 +68,7 @@ export interface Ctx {
    * simulator, and a person tapping while an agent drives interleaves exactly
    * the same way two agents do.
    */
-  leases: { acquire(threadId: string | null): LeaseOutcome };
+  leases: { acquire(threadId: string | null, udid?: string | null): LeaseOutcome };
   log(level: "info" | "warn" | "error", message: string): void;
   publish(kind: "look" | "live"): void;
   /**
@@ -99,6 +99,8 @@ export interface Ctx {
    * simulator it means out loud.
    */
   recentDestinations(limit: number): readonly import("./pick.js").RunDestination[];
+  /** Cached booted simulators already observed by the build tracker's collector. */
+  bootedSimulators?(): ReadonlyArray<{ udid: string; name: string; os: string }>;
   /**
    * The machine the simulators run on, and every other enrolled machine.
    *
@@ -137,7 +139,7 @@ export interface Ctx {
      * told the user nothing. Every other caller enqueues and watches the panel,
      * which is the surface that explains the wait.
      */
-    run(scope: ThreadScope, device: string | null): Promise<StillsSummary | null>;
+    run(scope: ThreadScope, device: string | null, signal?: AbortSignal): Promise<StillsSummary | null>;
   };
   /** Resolve a real thread, then ask through host-owned UI. */
   confirmAction(
@@ -183,4 +185,16 @@ export function dataDirOf(db: Db): string {
 
 export function framesRootOf(db: Db): string {
   return join(dataDirOf(db), "frames");
+}
+
+/** Normalize optional/nullable scope hints for `scopeForInvocation`. */
+export function cleanScopeHints(hints?: {
+  threadId?: string | null;
+  projectId?: string | null;
+} | null): { threadId?: string; projectId?: string } {
+  if (!hints) return {};
+  return {
+    ...(typeof hints.threadId === "string" && hints.threadId !== "" ? { threadId: hints.threadId } : {}),
+    ...(typeof hints.projectId === "string" && hints.projectId !== "" ? { projectId: hints.projectId } : {}),
+  };
 }

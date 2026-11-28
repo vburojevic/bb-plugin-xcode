@@ -7,7 +7,7 @@ import {
   splitStatements,
   tokenize,
 } from "../../src/sim/drive-script.js";
-import { centreOf, describeMiss, findByLabel, flatten, MAX_ELEMENTS } from "../../src/sim/ax.js";
+import { centreOf, describeMiss, findByLabel, flatten, MAX_DEPTH, MAX_ELEMENTS, MAX_VISITED } from "../../src/sim/ax.js";
 
 describe("splitting a script", () => {
   it("splits on semicolons and newlines", () => {
@@ -211,6 +211,83 @@ describe("flattening the accessibility tree", () => {
       },
     ];
     expect(flatten(wide).elements).toHaveLength(MAX_ELEMENTS);
+  });
+
+  it("drops zero-area and non-finite frames and stops at MAX_DEPTH", () => {
+    const deep = (): Record<string, unknown> => {
+      let node: Record<string, unknown> = {
+        AXLabel: "Too deep",
+        frame: { x: 1, y: 1, width: 10, height: 10 },
+        children: [],
+      };
+      for (let i = 0; i < MAX_DEPTH + 4; i += 1) {
+        node = { frame: { x: 0, y: 0, width: 100, height: 100 }, children: [node] };
+      }
+      return node;
+    };
+    const snapshot = flatten([
+      {
+        frame: { x: 0, y: 0, width: 100, height: 100 },
+        children: [
+          { AXLabel: "ZeroW", frame: { x: 0, y: 0, width: 0, height: 10 }, children: [] },
+          { AXLabel: "NegH", frame: { x: 0, y: 0, width: 10, height: -5 }, children: [] },
+          { AXLabel: "NaNX", frame: { x: Number.NaN, y: 0, width: 10, height: 10 }, children: [] },
+          { AXUniqueId: "submit_btn", AXLabel: "", frame: { x: 10, y: 20, width: 30, height: 10 }, children: [] },
+          deep(),
+        ],
+      },
+    ]);
+    expect(snapshot.elements.map((e) => e.id)).toEqual(["submit_btn"]);
+    expect(findByLabel(snapshot, "submit_btn")?.element.id).toBe("submit_btn");
+    expect(findByLabel(snapshot, "Too deep")).toBeNull();
+  });
+
+  it("handles null frames, null children, non-string AX values, cycles, and MAX_VISITED safely", () => {
+    const cyclic: Record<string, unknown> = {
+      AXLabel: "Loop",
+      frame: { x: 1, y: 1, width: 10, height: 10 },
+      children: [],
+    };
+    (cyclic.children as unknown[]).push(cyclic);
+
+    const malformed = [
+      {
+        frame: { x: 0, y: 0, width: 100, height: 100 },
+        children: [
+          null,
+          "bad-child",
+          { AXLabel: "NullFrame", frame: null, children: [] },
+          {
+            AXUniqueId: 123,
+            AXLabel: { nested: true },
+            AXValue: 42,
+            role_description: true,
+            type: null,
+            frame: { x: 5, y: 5, width: 20, height: 10 },
+            children: [],
+          },
+          cyclic,
+        ],
+      },
+    ];
+    const snap = flatten(malformed);
+    expect(snap.elements).toHaveLength(2);
+    expect(snap.elements[0]?.value).toBe("42");
+    expect(snap.elements[0]?.id).toBe(snap.elements[0]?.path);
+    expect(snap.elements[1]?.label).toBe("Loop");
+
+    // Pathological zero-area wide tree is bounded by MAX_VISITED.
+    const huge = [
+      {
+        frame: { x: 0, y: 0, width: 100, height: 100 },
+        children: Array.from({ length: MAX_VISITED + 500 }, (_u, i) => ({
+          AXLabel: `zero-${i}`,
+          frame: { x: 0, y: 0, width: 0, height: 0 },
+          children: [],
+        })),
+      },
+    ];
+    expect(flatten(huge).elements).toEqual([]);
   });
 });
 

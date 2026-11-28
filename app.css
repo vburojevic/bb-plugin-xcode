@@ -158,6 +158,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .bbx-stack-card.bbx-tinted {
+    transition: none;
+  }
   .bbx-progress-comet {
     animation: none;
     transform: none;
@@ -476,6 +479,43 @@
   border-radius: 9999px;
 }
 
+.bbxs-scroll-x {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--foreground) 25%, transparent) transparent;
+}
+
+.bbxs-scroll-x::-webkit-scrollbar {
+  height: 8px;
+}
+
+.bbxs-scroll-x::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklab, var(--foreground) 25%, transparent);
+  border-radius: 9999px;
+}
+
+/* Container-driven layout for narrow docked panels (~360px) and wide tabs. */
+.bbx-panel-container {
+  container-type: inline-size;
+}
+
+.bbxs-stills-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@container (max-width: 320px) {
+  .bbxs-stills-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (min-width: 560px) {
+  .bbxs-stills-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 /* ---------------------------------------------------------------------------
  * Diff tiles
  * ------------------------------------------------------------------------ */
@@ -490,6 +530,10 @@
   opacity: 0.4;
   mix-blend-mode: normal;
   pointer-events: none;
+}
+
+.bbxs-mask[data-hidden="true"] {
+  opacity: 0;
 }
 
 .bbxs-tile-crossfade {

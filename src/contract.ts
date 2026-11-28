@@ -160,6 +160,8 @@ export const rpcContract = defineRpcContract({
     input: z.object({ id: z.string() }).strict(),
     output: z.object({
       run: runSchema.nullable(),
+      /** Host id for `experimental_FileLink` targets; null when unresolved. */
+      fileHostId: z.string().nullable(),
       findings: z.array(findingSchema),
       tests: z.array(testSchema),
     }),
@@ -217,6 +219,36 @@ export const rpcContract = defineRpcContract({
   },
 
   /**
+   * Batched per-thread build status for sidebar thread-row metadata.
+   *
+   * Returns one compact summary per requested thread that has an active build
+   * or a non-dismissed verdicted run, so `experimental_threadRowMetadata`
+   * loads the whole sidebar in a single RPC.
+   */
+  threadStatuses: {
+    input: z
+      .object({
+        threadIds: z.array(z.string().min(1).max(200)).max(200),
+      })
+      .strict(),
+    output: z.object({
+      statuses: z.record(
+        z.string(),
+        z.object({
+          runId: z.string(),
+          status: runStatus,
+          kind: runKind,
+          scheme: z.string().nullable(),
+          errorCount: z.number(),
+          warningCount: z.number(),
+          testFailed: z.number().nullable(),
+          startedAt: z.number(),
+        }),
+      ),
+    }),
+  },
+
+  /**
    * Everything the live activity banner needs in one call. With `runId`
    * the card pins that run; otherwise it shows the thread's own activity
    * (scope resolved server-side from `threadId`), falling back to
@@ -264,6 +296,8 @@ export const rpcContract = defineRpcContract({
        * present as a broken one.
        */
       recordedSnapshots: z.number(),
+      /** Resolved host id for `experimental_FileLink` targets on findings; null when unknown. */
+      fileHostId: z.string().nullable(),
       /** Error findings for the pinned/relevant run when it has problems. */
       findings: z.array(findingSchema),
       /** Failed tests for the pinned/relevant run. */

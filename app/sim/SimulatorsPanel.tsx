@@ -184,7 +184,11 @@ function StillsRoute({ subPath, go }: { subPath: string; go: (next: string) => v
         />
       }
       busy={busy}
-      baselineReplaces={null}
+      baselineReplaces={
+        stills.baseline?.lookId != null && stills.baseline.lookId !== stills.summary?.lookId
+          ? (stills.baseline.commitSha?.slice(0, 7) ?? stills.baseline.lookId)
+          : null
+      }
       onRun={() => guard(stills.run())}
       onSetBaseline={() => guard(stills.setBaseline())}
       onAcceptIdentity={(id) => guard(stills.acceptIdentity(id))}

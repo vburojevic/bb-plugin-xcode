@@ -16,13 +16,14 @@
  * part only in the browsers that felt like it — which is how "The stream
  * stopped" ended up over a video that was playing.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { liveVeil, metaLine, TONE_CLASS } from "./copy";
 import type { Action } from "./copy";
 import {
   contentRect,
+  crosshairStyle,
   keyStep,
   PINCH_IDLE_END_MS,
   PINCH_INITIAL_SPREAD,
@@ -643,6 +644,8 @@ function LiveFrame({
         cancelAnimationFrame(acc.frame);
         acc.frame = 0;
       }
+      acc.dx = 0;
+      acc.dy = 0;
       endPinchRef.current();
     };
   }, [interactive]);
@@ -694,6 +697,48 @@ function LiveFrame({
     [crosshair, interactive, onStep],
   );
 
+  const hasCrosshair = crosshair !== null;
+  const [crosshairBoxes, setCrosshairBoxes] = useState<{
+    frame: { left: number; top: number; width: number; height: number };
+    canvas: { left: number; top: number; width: number; height: number };
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!hasCrosshair) {
+      setCrosshairBoxes(null);
+      return;
+    }
+    const frameNode = frameRef.current;
+    const canvasNode = canvasRef.current;
+    if (frameNode === null || canvasNode === null) {
+      setCrosshairBoxes(null);
+      return;
+    }
+    const measure = (): void => {
+      const f = frameNode.getBoundingClientRect();
+      const c = canvasNode.getBoundingClientRect();
+      setCrosshairBoxes({
+        frame: { left: f.left, top: f.top, width: f.width, height: f.height },
+        canvas: { left: c.left, top: c.top, width: c.width, height: c.height },
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(frameNode);
+    observer.observe(canvasNode);
+    return () => observer.disconnect();
+  }, [hasCrosshair, screen?.width, screen?.height]);
+
+  const crosshairPos =
+    crosshair === null
+      ? null
+      : crosshairStyle(
+          crosshairBoxes?.frame ?? null,
+          crosshairBoxes?.canvas ?? null,
+          screen,
+          crosshair,
+        );
+
   return (
     <div
       ref={frameRef}
@@ -726,11 +771,11 @@ function LiveFrame({
         />
       )}
 
-      {crosshair !== null ? (
+      {crosshairPos !== null ? (
         <span
           aria-hidden
           className="pointer-events-none absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-primary"
-          style={{ left: `${crosshair.x * 100}%`, top: `${crosshair.y * 100}%` }}
+          style={crosshairPos}
         />
       ) : null}
 

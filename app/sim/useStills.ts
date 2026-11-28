@@ -69,21 +69,42 @@ export interface OnboardPlan {
   searched: string | null;
 }
 
+export interface BaselineInfo {
+  lookId: string | null;
+  setAt: number | null;
+  setBy: string | null;
+  commitSha: string | null;
+  identityCount: number;
+}
+
 interface Snapshot {
   summary: LookSummary | null;
   plan: OnboardPlan | null;
+  baseline: BaselineInfo | null;
   error: string | null;
 }
 
-const EMPTY: Snapshot = { summary: null, plan: null, error: null };
+type ScopeHints = { threadId: string | null; projectId: string | null };
+
+const EMPTY: Snapshot = { summary: null, plan: null, baseline: null, error: null };
 let snapshot: Snapshot = EMPTY;
 const listeners = new Set<() => void>();
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 let rpc: Rpc | null = null;
+const mountedScopes = new Map<symbol, ScopeHints>();
 let inFlight = false;
 let hasQueued = false;
 let queuedLookId: string | undefined = undefined;
 let requestSeq = 0;
+let lastRequestKey = "";
+
+function activeScopeHints(): ScopeHints {
+  let latestScoped: ScopeHints | null = null;
+  for (const scope of mountedScopes.values()) {
+    if (scope.threadId !== null || scope.projectId !== null) latestScoped = scope;
+  }
+  return latestScoped ?? { threadId: null, projectId: null };
+}
 
 function emit(patch: Partial<Snapshot>): void {
   snapshot = { ...snapshot, ...patch };
@@ -93,6 +114,12 @@ function emit(patch: Partial<Snapshot>): void {
 function refresh(lookId?: string): void {
   const client = rpc;
   if (client === null) return;
+  const scope = activeScopeHints();
+  const nextKey = `${scope.threadId ?? ""}|${scope.projectId ?? ""}|${lookId ?? ""}`;
+  if (nextKey !== lastRequestKey) {
+    lastRequestKey = nextKey;
+    requestSeq += 1;
+  }
   if (inFlight) {
     hasQueued = true;
     queuedLookId = lookId;
@@ -101,15 +128,17 @@ function refresh(lookId?: string): void {
   inFlight = true;
   const seq = ++requestSeq;
   Promise.allSettled([
-    client.call("stillsLatest", lookId === undefined ? {} : { lookId }),
-    client.call("onboardPlan", {}),
+    client.call("stillsLatest", lookId === undefined ? scope : { lookId, ...scope }),
+    client.call("onboardPlan", scope),
+    client.call("baselineShow", scope),
   ])
-    .then(([latest, plan]) => {
+    .then(([latest, plan, baseline]) => {
       if (seq !== requestSeq) return;
       const patch: Partial<Snapshot> = { error: null };
       if (latest.status === "fulfilled") patch.summary = latest.value as LookSummary;
       else patch.error = describe(latest.reason);
       if (plan.status === "fulfilled") patch.plan = plan.value as OnboardPlan;
+      if (baseline.status === "fulfilled") patch.baseline = baseline.value as BaselineInfo;
       emit(patch);
     })
     .finally(() => {
@@ -130,10 +159,12 @@ function describe(error: unknown): string {
 export function resetStillsStore(): void {
   snapshot = EMPTY;
   rpc = null;
+  mountedScopes.clear();
   inFlight = false;
   hasQueued = false;
   queuedLookId = undefined;
   requestSeq += 1;
+  lastRequestKey = "";
   listeners.clear();
 }
 
@@ -150,7 +181,8 @@ export function isOnboarded(plan: OnboardPlan | null): boolean {
 export function useStills(lookId?: string) {
   const client = useRpc<typeof rpcContract>();
   const { threadId, projectId } = useBbContext();
-  rpc = client;
+  const scopeTokenRef = useRef<symbol | null>(null);
+  scopeTokenRef.current ??= Symbol("stills-scope");
 
   const value = useSyncExternalStore(
     (listener) => {
@@ -161,7 +193,16 @@ export function useStills(lookId?: string) {
     () => snapshot,
   );
 
-  useEffect(() => refresh(lookId), [lookId]);
+  useEffect(() => {
+    rpc = client;
+    const token = scopeTokenRef.current!;
+    mountedScopes.set(token, { threadId: threadId ?? null, projectId: projectId ?? null });
+    refresh(lookId);
+    return () => {
+      mountedScopes.delete(token);
+      if (mountedScopes.size > 0) refresh();
+    };
+  }, [client, lookId, threadId, projectId]);
 
   useRealtime("simulator-changed", (payload: unknown) => {
     if ((payload as { kind?: string } | null)?.kind === "look") refresh(lookId);

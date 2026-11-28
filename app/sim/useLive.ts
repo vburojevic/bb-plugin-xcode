@@ -108,11 +108,28 @@ const EMPTY: Snapshot = {
   isLoading: true,
 };
 
+type ScopeHints = { threadId: string | null; projectId: string | null };
+
 let snapshot: Snapshot = EMPTY;
 const listeners = new Set<() => void>();
 let rpc: Rpc | null = null;
+const mountedScopes = new Map<symbol, ScopeHints>();
 let inFlight = false;
 let queued = false;
+let requestSeq = 0;
+let lastScopeKey = "";
+
+function activeScopeHints(): ScopeHints {
+  let latestScoped: ScopeHints | null = null;
+  for (const scope of mountedScopes.values()) {
+    if (scope.threadId !== null || scope.projectId !== null) latestScoped = scope;
+  }
+  return latestScoped ?? { threadId: null, projectId: null };
+}
+
+function scopeKeyOf(scope: ScopeHints): string {
+  return `${scope.threadId ?? ""}|${scope.projectId ?? ""}`;
+}
 
 /**
  * The one live-input pipe.
@@ -210,17 +227,27 @@ function getSnapshot(): Snapshot {
 function refresh(): void {
   const client = rpc;
   if (client === null) return;
+  const scope = activeScopeHints();
+  const nextScopeKey = scopeKeyOf(scope);
+  if (nextScopeKey !== lastScopeKey) {
+    lastScopeKey = nextScopeKey;
+    requestSeq += 1;
+  }
   if (inFlight) {
     queued = true;
     return;
   }
   inFlight = true;
+  const seq = ++requestSeq;
   emit({ isLoading: snapshot.state === null });
 
   Promise.allSettled([
     client.call("liveState", {}),
     client.call("devices"),
-    client.call("liveFrames", {}),
+    client.call("liveFrames", {
+      threadId: scope.threadId,
+      projectId: scope.projectId,
+    }),
   ])
     .then(([live, devices, frames]) => {
       const patch: Partial<Snapshot> = { isLoading: false, error: null };
@@ -229,7 +256,7 @@ function refresh(): void {
       else patch.error = describe(live.reason);
       if (devices.status === "fulfilled") patch.devices = devices.value as DeviceList;
       else patch.error = patch.error ?? describe(devices.reason);
-      if (frames.status === "fulfilled") {
+      if (frames.status === "fulfilled" && seq === requestSeq) {
         patch.frames = (frames.value as { frames: CapturedFrame[] }).frames;
       }
       emit(patch);
@@ -251,8 +278,11 @@ function describe(error: unknown): string {
 export function resetLiveStore(): void {
   snapshot = EMPTY;
   rpc = null;
+  mountedScopes.clear();
   inFlight = false;
   queued = false;
+  requestSeq += 1;
+  lastScopeKey = "";
   touches = null;
   stepChain = Promise.resolve();
   visibleReattach.reset();
@@ -278,13 +308,21 @@ export interface LiveApi extends Snapshot {
 export function useLive(): LiveApi {
   const client = useRpc<typeof rpcContract>();
   const { threadId, projectId } = useBbContext();
-  rpc = client;
+  const scopeTokenRef = useRef<symbol | null>(null);
+  scopeTokenRef.current ??= Symbol("live-scope");
 
   const value = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   useEffect(() => {
+    rpc = client;
+    const token = scopeTokenRef.current!;
+    mountedScopes.set(token, { threadId: threadId ?? null, projectId: projectId ?? null });
     refresh();
-  }, []);
+    return () => {
+      mountedScopes.delete(token);
+      if (mountedScopes.size > 0) refresh();
+    };
+  }, [client, threadId, projectId]);
 
   useRealtime("simulator-changed", (payload: unknown) => {
     const kind = (payload as { kind?: string } | null)?.kind;
@@ -358,16 +396,17 @@ export function useLive(): LiveApi {
 
   const capture = useCallback(
     async (label?: string) => {
-      const result = (await client.call(
-        "liveCapture",
-        label === undefined ? {} : { label },
-      )) as { frame: CapturedFrame; summary: string };
+      const result = (await client.call("liveCapture", {
+        ...(label === undefined ? {} : { label }),
+        threadId,
+        projectId,
+      })) as { frame: CapturedFrame; summary: string };
       // The new tile appears where frames live, which is a better confirmation
       // than a toast that covers it.
       emit({ frames: [result.frame, ...snapshot.frames].slice(0, 12) });
       return { summary: result.summary };
     },
-    [client],
+    [client, projectId, threadId],
   );
 
   /**

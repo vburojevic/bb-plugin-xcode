@@ -28,6 +28,28 @@ const LOCAL_ICONS = {
     ["path", { d: "M16 12H8", stroke: "currentColor", strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: "1.5" }],
     ["circle", { cx: "12", cy: "12", r: "10", stroke: "currentColor", strokeWidth: "1.5" }],
   ],
+  Copy: [
+    [
+      "path",
+      {
+        d: "M9 9.5C9 8.67157 9.67157 8 10.5 8H18.5C19.3284 8 20 8.67157 20 9.5V18.5C20 19.3284 19.3284 20 18.5 20H10.5C9.67157 20 9 19.3284 9 18.5V9.5Z",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+    [
+      "path",
+      {
+        d: "M6 15H5.5C4.67157 15 4 14.3284 4 13.5V5.5C4 4.67157 4.67157 4 5.5 4H13.5C14.3284 4 15 4.67157 15 5.5V6",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+  ],
   SmartWatch: [
     ["circle", { cx: "12", cy: "12", r: "6", stroke: "currentColor", strokeWidth: "1.5" }],
     [

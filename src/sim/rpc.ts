@@ -7,9 +7,17 @@
  * cannot show it while the call that would tell it is still open. `doctor`
  * answers from the preflight cache.
  */
-import type { Ctx } from "./context.js";
+import { cleanScopeHints, type Ctx } from "./context.js";
 import type { LiveState } from "./live.js";
-import { DRIVABLE_PLATFORMS, pickDefaultDevice, SimctlError, type SimDevice } from "./devices.js";
+import {
+  DRIVABLE_PLATFORMS,
+  findDeviceByNameOrUdid,
+  pickDefaultDevice,
+  SimctlError,
+  type Family,
+  type Platform,
+  type SimDevice,
+} from "./devices.js";
 import { pickSimulator, udidFromDestination, type RunDestination } from "./pick.js";
 
 /**
@@ -20,10 +28,11 @@ import { pickSimulator, udidFromDestination, type RunDestination } from "./pick.
  */
 const RECENT_DESTINATION_LIMIT = 200;
 
-/** The newest tracked build per simulator, keyed by upper-cased UDID. */
+/** The newest local tracked build per simulator, keyed by upper-cased UDID. */
 export function latestBuildPerDevice(runs: readonly RunDestination[]): Map<string, number> {
   const newest = new Map<string, number>();
   for (const run of runs) {
+    if ((run.hostId ?? null) !== null) continue;
     const udid = udidFromDestination(run.destination);
     if (udid === null) continue;
     const seen = newest.get(udid);
@@ -175,16 +184,76 @@ export function toLiveStateDto(ctx: Ctx, state: LiveState): LiveStateDto {
   };
 }
 
+/**
+ * Parse a collector's cached simulator label (`"iOS 26.5"`, `"watchOS 11.2"`,
+ * `"tvOS 18.2"`, `"xrOS 2.2"`) into structured platform, family, and bare
+ * version for `simPick`'s fallback path.
+ */
+function parseCachedSimulator(sim: {
+  udid: string;
+  name: string;
+  os: string;
+}): SimDevice {
+  const os = sim.os.trim();
+  let platform: Platform;
+  let family: Family;
+  if (/^watchos\b/i.test(os) || /watch/i.test(sim.name)) {
+    platform = "watchOS";
+    family = "watch";
+  } else if (/^(?:visionos|xros)\b/i.test(os) || /vision/i.test(sim.name)) {
+    platform = "visionOS";
+    family = "vision";
+  } else if (/^tvos\b/i.test(os) || /apple\s*tv/i.test(sim.name)) {
+    platform = "tvOS";
+    family = "tv";
+  } else if (/^ipados\b/i.test(os) || /ipad/i.test(sim.name)) {
+    platform = "iPadOS";
+    family = "ipad";
+  } else {
+    platform = "iOS";
+    family = "iphone";
+  }
+  const osVersion = os.replace(/^(?:iOS|iPadOS|tvOS|watchOS|visionOS|xrOS)\s+/i, "");
+  return {
+    udid: sim.udid,
+    name: sim.name,
+    state: "Booted",
+    runtimeId: "",
+    osVersion,
+    platform,
+    family,
+    isAvailable: true,
+    lastBootedAt: null,
+  };
+}
+
 export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsStore()) {
+  // Hold the panel lease across an active pointer/pinch gesture (begin -> end)
+  // so an agent cannot interleave taps mid-drag. Bounded by `LEASE_TTL_MS` in
+  // `LeaseRegistry` so a disconnected panel can never wedge the device.
+  let panelGestureLease: { udid: string; release: () => void } | null = null;
+  const releasePanelGesture = (): void => {
+    const held = panelGestureLease;
+    panelGestureLease = null;
+    held?.release();
+  };
+
   return {
     ...makeStillsHandlers(ctx),
-    async doctor({ refresh }: { refresh?: boolean }) {
+    async doctor({
+      refresh,
+      threadId,
+      projectId,
+    }: {
+      refresh?: boolean;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const preflight = refresh === true ? await ctx.refreshPreflight() : await ctx.preflight();
-      // A nav panel owns a route rather than a thread, so this is the default
-      // project's checkout. `scopeForThread` answers `null` when it cannot tell,
-      // and `null` here means "do not claim the checkout is elsewhere" — a
-      // refusal on a guess is worse than an attempt.
-      const scope = await ctx.scopeForThread(null);
+      // A nav panel owns a route rather than a thread, so omitting both hints
+      // resolves the default project's checkout. Passing `threadId`/`projectId`
+      // from a thread-scoped view checks that checkout's host instead.
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       return {
         probes: preflight.probes.map((probe) => ({
           id: probe.id,
@@ -216,7 +285,14 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         devices = result.devices;
         booted = result.bootedUdids;
       } catch {
-        return { device: null, booted: false, reason: null, because: null, alternatives: [] };
+        // Fall back to the tracker's cached booted simulator snapshot when a
+        // transient `simctl list` fails under load.
+        const cachedBooted = ctx.bootedSimulators?.() ?? [];
+        if (cachedBooted.length === 0) {
+          return { device: null, booted: false, reason: null, because: null, alternatives: [] };
+        }
+        devices = cachedBooted.map(parseCachedSimulator);
+        booted = cachedBooted.map((sim) => sim.udid);
       }
 
       const bootedSet = new Set(booted);
@@ -236,6 +312,8 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         runs: ctx.recentDestinations(RECENT_DESTINATION_LIMIT),
         threadId,
         projectId: (await ctx.scopeForInvocation({ threadId: threadId ?? undefined }))?.projectId ?? null,
+        // Local simulator picking must only consult builds targeting this Mac.
+        hostId: null,
         mirroring: live.device?.udid ?? null,
         // Ranked on the real `SimDevice` rows, not on reconstructed ones:
         // `pickDefaultDevice` sorts by OS version, model number and tier, and
@@ -388,6 +466,7 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
           confirmLabel: "Erase permanently",
         });
         if (!approved) throw new Error("Erase was not confirmed.");
+        releasePanelGesture();
         await ctx.live.erase(erase);
       } else if (shutdown !== undefined) {
         const target = ctx.live.currentDevice();
@@ -400,25 +479,52 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
           confirmLabel: "Shut down",
         });
         if (!approved) throw new Error("Shutdown was not confirmed.");
+        releasePanelGesture();
         await ctx.live.shutdown(shutdown);
       } else {
+        releasePanelGesture();
         await ctx.live.stop();
       }
       return toLiveStateDto(ctx, ctx.live.state());
     },
 
-    async liveCapture({ label, settleMs }: { label?: string; settleMs?: number }) {
-      const result = await captureNow(ctx, label ?? null, settleMs);
-      const frame = getFrame(ctx.db, result.frameId);
-      if (frame === null) throw new Error("The capture was written but could not be read back.");
-      ctx.publish("look");
-      return { frame: toFrameDto(ctx.pluginId, frame), summary: result.summary };
+    async liveCapture({
+      label,
+      settleMs,
+      threadId,
+      projectId,
+    }: {
+      label?: string;
+      settleMs?: number;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const udid = ctx.live.currentDevice()?.udid ?? null;
+      const lease = ctx.leases.acquire(null, udid);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const result = await captureNow(ctx, label ?? null, settleMs, { threadId, projectId });
+        const frame = getFrame(ctx.db, result.frameId);
+        if (frame === null) throw new Error("The capture was written but could not be read back.");
+        ctx.publish("look");
+        return { frame: toFrameDto(ctx.pluginId, frame), summary: result.summary };
+      } finally {
+        lease.release();
+      }
     },
 
-    async liveFrames({ limit }: { limit?: number }) {
+    async liveFrames({
+      limit,
+      threadId,
+      projectId,
+    }: {
+      limit?: number;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const device = ctx.live.currentDevice();
       if (device === null) return { frames: [] };
-      const scope = await ctx.scopeForThread(null);
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       if (scope === null) return { frames: [] };
       const frames = recentCaptures(ctx.db, scope.scope.scopeKey, device.udid, limit ?? 12);
       return { frames: frames.map((frame) => toFrameDto(ctx.pluginId, frame)) };
@@ -464,37 +570,65 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async liveInput({ step }: { step: Step }) {
-      const socket = ctx.live.requireSocket();
-      const result = await executeStep(socket, step, coordinatesOnly, {
-        pasteText: (text) => ctx.live.pasteText(text),
-      });
-      // A tap can move the foreground app, and the meta line under the frame
-      // claims to say which one is there.
-      if (step.kind === "tap" || step.kind === "button") {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const lease = ctx.leases.acquire(null);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const socket = ctx.live.requireSocket();
+        const result = await executeStep(socket, step, coordinatesOnly, {
+          pasteText: (text) => ctx.live.pasteText(text),
+        });
+        // A tap can move the foreground app, and the meta line under the frame
+        // claims to say which one is there.
+        if (step.kind === "tap" || step.kind === "button") {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { log: result.log, dropped: result.dropped };
+      } finally {
+        lease.release();
       }
-      return { log: result.log, dropped: result.dropped };
     },
 
     async liveTouch({ phase, x, y }: { phase: "begin" | "move" | "end"; x: number; y: number }) {
-      const ok = ctx.live.touch(phase, x, y);
-      // A finger coming up can move the foreground app, and the meta line
-      // claims to say which one is there. Once per gesture end — never per
-      // move, or the probe would run at display rate.
-      if (phase === "end") {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const udid = ctx.live.currentDevice()?.udid ?? "none";
+      if (panelGestureLease !== null && panelGestureLease.udid !== udid) {
+        releasePanelGesture();
       }
-      return { ok };
+      const lease = ctx.leases.acquire(null, udid);
+      if (!lease.ok) return { ok: false };
+      if (phase === "begin") {
+        // Hold across the full gesture (begin -> move -> end), releasing any
+        // prior unclosed panel gesture handle while keeping the new lease held.
+        releasePanelGesture();
+        panelGestureLease = { udid, release: lease.release };
+      }
+      let ok = false;
+      try {
+        ok = ctx.live.touch(phase, x, y);
+        // A finger coming up can move the foreground app, and the meta line
+        // claims to say which one is there. Once per gesture end — never per
+        // move, or the probe would run at display rate.
+        if (phase === "end") {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { ok };
+      } finally {
+        if (phase === "begin") {
+          if (!ok) releasePanelGesture();
+        } else {
+          lease.release();
+          if (phase === "end") releasePanelGesture();
+        }
+      }
     },
 
     async uiOptions() {
@@ -512,18 +646,49 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async liveStream({ events }: { events: LiveStreamEvent[] }) {
-      const ok = ctx.live.stream(events);
-      // Same probe, same discipline: once per batch that lifts a finger,
-      // never per move.
-      if (ok && events.some((event) => event.kind !== "scroll" && event.phase === "end")) {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const udid = ctx.live.currentDevice()?.udid ?? "none";
+      if (panelGestureLease !== null && panelGestureLease.udid !== udid) {
+        releasePanelGesture();
       }
-      return { ok };
+      const lease = ctx.leases.acquire(null, udid);
+      if (!lease.ok) return { ok: false };
+      let gestureActive = panelGestureLease !== null;
+      let sawEnd = false;
+      for (const event of events) {
+        if (event.kind === "scroll") continue;
+        if (event.phase === "begin") gestureActive = true;
+        else if (event.phase === "end") {
+          gestureActive = false;
+          sawEnd = true;
+        }
+      }
+      let ok = false;
+      try {
+        ok = ctx.live.stream(events);
+        // Same probe, same discipline: once per batch that lifts a finger,
+        // never per move.
+        if (ok && sawEnd) {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { ok };
+      } finally {
+        if (ok && gestureActive) {
+          if (panelGestureLease === null) {
+            panelGestureLease = { udid, release: lease.release };
+          } else {
+            // Existing panelGestureLease already holds depth=1; drop the re-entrant hold.
+            lease.release();
+          }
+        } else {
+          lease.release();
+          if (!gestureActive) releasePanelGesture();
+        }
+      }
     },
   };
 }
@@ -535,20 +700,54 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
  * Shared by the RPC handler, the agent tool and `bb xcode sim shot`, so a frame taken
  * three ways is one frame taken one way.
  */
+export interface CaptureNowOptions {
+  threadId?: string | null;
+  projectId?: string | null;
+  udid?: string | null;
+  signal?: AbortSignal;
+}
+
 export async function captureNow(
   ctx: Ctx,
   label: string | null,
   settleMs?: number,
+  options?: CaptureNowOptions,
 ): Promise<Awaited<ReturnType<typeof capture>>> {
-  const device = ctx.live.currentDevice();
+  const current = ctx.live.currentDevice();
+  const wanted = options?.udid?.trim() ?? "";
+  let device = current;
+  let screen = ctx.live.state().screen;
+
+  if (wanted !== "") {
+    if (current !== null && current.udid.toLowerCase() === wanted.toLowerCase()) {
+      device = current;
+    } else {
+      const devices = await ctx.driver.list(options?.signal);
+      const matched = findDeviceByNameOrUdid(devices, wanted);
+      if (matched === null) {
+        throw new Error(`No simulator matched "${wanted}".`);
+      }
+      if (matched.state !== "Booted") {
+        throw new Error(`${matched.name} is not booted.`);
+      }
+      device = { udid: matched.udid, name: matched.name, osVersion: matched.osVersion };
+      screen = null;
+    }
+  }
+
   if (device === null) throw new Error("No simulator is running.");
   const address = ctx.live.address();
   if (address === null) throw new Error("The capture host is not running.");
-  const scope = await ctx.scopeForThread(null);
+  const scope = await ctx.scopeForInvocation(
+    cleanScopeHints({ threadId: options?.threadId, projectId: options?.projectId }),
+  );
   if (scope === null) {
     throw new Error("Xcode Simulators could not work out which project this is.");
   }
-  const head = await ctx.gitHead(scope.scope.checkoutPath);
+  const head =
+    scope.checkoutElsewhere !== null
+      ? { commitSha: null, branch: null }
+      : await ctx.gitHead(scope.scope.checkoutPath);
   return capture({
     db: ctx.db,
     store: ctx.store,
@@ -558,9 +757,10 @@ export async function captureNow(
     projectId: scope.projectId,
     commitSha: head.commitSha,
     branch: head.branch,
-    screen: ctx.live.state().screen,
+    screen,
     label,
     settleMs,
+    signal: options?.signal,
     now: Date.now,
   });
 }

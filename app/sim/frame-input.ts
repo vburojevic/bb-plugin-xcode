@@ -63,6 +63,30 @@ export function contentRect(rect: Rect, screen: { width: number; height: number 
   };
 }
 
+/**
+ * Position the keyboard crosshair inside `.bbxs-frame` over the rendered
+ * (possibly letterboxed) device picture rather than the outer container box.
+ */
+export function crosshairStyle(
+  frameRect: Rect | null,
+  canvasRect: Rect | null,
+  screen: { width: number; height: number } | null,
+  point: { x: number; y: number },
+): { left: string; top: string } {
+  if (
+    frameRect === null ||
+    canvasRect === null ||
+    canvasRect.width <= 0 ||
+    canvasRect.height <= 0
+  ) {
+    return { left: `${point.x * 100}%`, top: `${point.y * 100}%` };
+  }
+  const content = contentRect(canvasRect, screen);
+  const left = content.left - frameRect.left + point.x * content.width;
+  const top = content.top - frameRect.top + point.y * content.height;
+  return { left: `${left}px`, top: `${top}px` };
+}
+
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(1, Math.max(0, value));

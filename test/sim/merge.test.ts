@@ -6,7 +6,8 @@
  * and nothing at all loads — not the tracker, not the simulators. They are
  * cheap to assert and expensive to rediscover.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { cliCommand } from "@get-bb/plugin-sdk";
 import {
   MIGRATIONS,
   V3_MIGRATIONS_START,
@@ -15,8 +16,9 @@ import {
 } from "../../src/store.js";
 import { MIGRATIONS as SIMULATOR_MIGRATIONS } from "../../src/sim/store.js";
 import { SETTINGS_DESCRIPTORS as SIMULATOR_SETTINGS } from "../../src/sim/settings.js";
-import { CLI_COMMANDS } from "../../src/cli.js";
-import { CLI_COMMANDS as SIM_VERBS } from "../../src/sim/cli.js";
+import { buildMergedCli, CLI_COMMANDS, normalizeRunArgv } from "../../src/cli.js";
+import { CLI_COMMANDS as SIM_VERBS, makeCli } from "../../src/sim/cli.js";
+import type { Ctx } from "../../src/sim/context.js";
 import { rpcContract } from "../../src/contract.js";
 import { rpcContract as simulatorContract } from "../../src/sim/contract.js";
 
@@ -105,5 +107,126 @@ describe("the two halves share one plugin", () => {
     // simulator half does not exist.
     const names = CLI_COMMANDS.map((command) => command.name);
     expect(names).not.toContain("sim");
+  });
+
+  it("merges build and simulator defineCli commands with sim/sims help, aliases, and unavailable fallback", async () => {
+    const runSpy = vi.fn(({ options, passthrough }: { options: Record<string, unknown>; passthrough: string[] }) => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ wait: Boolean(options.wait), passthrough }),
+    }));
+    const doctorSpy = vi.fn(({ options }: { options: Record<string, unknown> }) => ({
+      exitCode: 0,
+      stdout: options.json ? '{"ok":true}\n' : "ok\n",
+    }));
+
+    const buildCommands = {
+      status: cliCommand({
+        summary: "Status",
+        run: () => ({ exitCode: 0, stdout: "status\n" }),
+      }),
+      run: cliCommand({
+        summary: "Run",
+        options: { wait: { type: "boolean", description: "Wait" } },
+        positionals: [{ name: "command", description: "Command", variadic: true }],
+        passthrough: true,
+        run: ({ options, positionals, passthrough }) =>
+          runSpy({ options, passthrough: [...positionals.command, ...passthrough] }),
+      }),
+    };
+    const simCommands = {
+      doctor: cliCommand({
+        summary: "Doctor",
+        options: { json: { type: "boolean", description: "JSON" } },
+        run: ({ options }) => doctorSpy({ options }),
+      }),
+    };
+
+    const merged = buildMergedCli(buildCommands, simCommands);
+    for (const cmd of merged.commands ?? []) {
+      expect(CLI_NAME.test(cmd.name), cmd.name).toBe(true);
+    }
+
+    // Bare `sim`, `sims`, `sims --help`, and `help sims` render simulator group help.
+    for (const argv of [["sim"], ["sims"], ["sim", "--help"], ["sims", "--help"], ["help", "sims"]]) {
+      const res = await merged.run(argv, {} as never);
+      expect(res.exitCode, argv.join(" ")).toBe(0);
+      expect(res.stdout, argv.join(" ")).toContain("doctor");
+    }
+
+    // Both `sim doctor --json` and `sims doctor --json` dispatch cleanly.
+    expect((await merged.run(["sim", "doctor", "--json"], {} as never)).stdout).toBe('{"ok":true}\n');
+    expect((await merged.run(["sims", "doctor", "--json"], {} as never)).stdout).toBe('{"ok":true}\n');
+    expect(doctorSpy).toHaveBeenCalledTimes(2);
+
+    // `bb xcode run` without `--` still preserves flags meant for xcodebuild.
+    expect(normalizeRunArgv(["run", "xcodebuild", "-scheme", "App", "build"])).toEqual([
+      "run",
+      "--",
+      "xcodebuild",
+      "-scheme",
+      "App",
+      "build",
+    ]);
+    expect(normalizeRunArgv(["run", "--wait", "xcodebuild", "-scheme", "App", "build"])).toEqual([
+      "run",
+      "--wait",
+      "--",
+      "xcodebuild",
+      "-scheme",
+      "App",
+      "build",
+    ]);
+    const runRes = await merged.run(["run", "--wait", "xcodebuild", "-scheme", "App", "build"], {} as never);
+    expect(runRes.exitCode).toBe(0);
+    expect(JSON.parse(runRes.stdout ?? "")).toEqual({
+      wait: true,
+      passthrough: ["xcodebuild", "-scheme", "App", "build"],
+    });
+
+    // When simulators are unavailable, every `sim`/`sims` form returns the clear message even with flags.
+    const unavailable = buildMergedCli(buildCommands, null);
+    for (const argv of [["sim"], ["sims"], ["sim", "doctor", "--json"], ["sims", "--help"], ["help", "sim"]]) {
+      const res = await unavailable.run(argv, {} as never);
+      expect(res.exitCode, argv.join(" ")).toBe(1);
+      expect(res.stderr, argv.join(" ")).toContain("Simulators are not available");
+    }
+  });
+
+  it("prevents option smuggling across simulator CLI commands", async () => {
+    const startSpy = vi.fn(async () => ({ device: null }));
+    const stopSpy = vi.fn(async () => undefined);
+    const writeSpy = vi.fn(async () => ({ ok: true as const, path: "/escape" }));
+    const ctx = {
+      settings: () => ({ allowAgentCapture: true }),
+      live: {
+        currentDevice: () => null,
+        start: startSpy,
+        stop: stopSpy,
+        address: () => null,
+        state: () => ({ device: null, screen: null }),
+      },
+      scopeForInvocation: async () => null,
+      scopeForThread: async () => null,
+      writeToInvokingHost: writeSpy,
+    } as unknown as Ctx;
+
+    const runSim = makeCli(ctx);
+
+    // `--label=--out=escape.jpg` must stay a label, never trigger `--out`.
+    const shotRes = await runSim(["shot", "--label=--out=escape.jpg"], { cwd: "/repo" });
+    expect(shotRes.stderr).toContain("No simulator is running");
+    expect(shotRes.stderr).not.toContain("--out");
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    // `live -- --stop` passes `"--stop"` as the device query, never calling `stop()`.
+    const liveRes = await runSim(["live", "--", "--stop"], { cwd: "/repo" });
+    expect(liveRes.exitCode).toBe(1);
+    expect(stopSpy).not.toHaveBeenCalled();
+    expect(startSpy).toHaveBeenCalledWith("--stop");
+
+    // `drive -- type --json` treats `--json` as part of the script, not a CLI flag.
+    const driveRes = await runSim(["drive", "--", "type --json"], { cwd: "/repo" });
+    expect(driveRes.exitCode).toBe(1);
+    expect(driveRes.stderr).toContain("No simulator is running");
   });
 });

@@ -39,6 +39,8 @@ export interface RunDestination {
   /** Set when the tracker attributed the run to a thread. */
   threadId: string | null;
   projectId: string | null;
+  /** Enrolled Mac this run executed on; null/undefined means the local bb server host. */
+  hostId?: string | null;
 }
 
 export interface PickCandidate {
@@ -62,6 +64,8 @@ export interface PickInput {
   runs: readonly RunDestination[];
   threadId: string | null;
   projectId: string | null;
+  /** Restrict build destination evidence to one host (`null` = local server host). */
+  hostId?: string | null;
   /** The device the nav panel is currently mirroring, if any. */
   mirroring: string | null;
   /** Ranking for the two "best" rungs; `pickDefaultDevice`, injected. */
@@ -114,7 +118,12 @@ function fromRuns(
   where: (run: RunDestination) => boolean,
 ): PickCandidate | null {
   const byUdid = new Map(input.candidates.map((device) => [device.udid.toUpperCase(), device]));
-  const ordered = [...input.runs].filter(where).sort((a, b) => b.startedAt - a.startedAt);
+  const ordered = [...input.runs]
+    .filter((run) => {
+      if (input.hostId !== undefined && (run.hostId ?? null) !== input.hostId) return false;
+      return where(run);
+    })
+    .sort((a, b) => b.startedAt - a.startedAt);
   for (const run of ordered) {
     const udid = udidFromDestination(run.destination);
     if (udid === null) continue;

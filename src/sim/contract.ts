@@ -328,9 +328,17 @@ export const onboardPlanSchema = z
   })
   .strict();
 
+const scopeHintId = z.string().max(200).nullable().optional();
+
 export const rpcContract = defineRpcContract({
   doctor: {
-    input: z.object({ refresh: z.boolean().optional() }).strict(),
+    input: z
+      .object({
+        refresh: z.boolean().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: doctorSchema,
   },
   devices: {
@@ -345,7 +353,7 @@ export const rpcContract = defineRpcContract({
    * right, where a silent one reads as a broken panel.
    */
   simPick: {
-    input: z.object({ threadId: z.string().nullable() }).strict(),
+    input: z.object({ threadId: z.string().max(200).nullable() }).strict(),
     output: z
       .object({
         device: liveDeviceSchema.nullable(),
@@ -385,8 +393,8 @@ export const rpcContract = defineRpcContract({
       .object({
         erase: z.string().optional(),
         shutdown: z.string().optional(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: liveStateSchema,
@@ -397,13 +405,21 @@ export const rpcContract = defineRpcContract({
       .object({
         label: z.string().max(120).optional(),
         settleMs: z.number().int().min(0).max(5000).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ frame: frameSchema, summary: z.string() }).strict(),
   },
   /** The Frames strip: the last captures from this device, newest first. */
   liveFrames: {
-    input: z.object({ limit: z.number().int().min(1).max(48).optional() }).strict(),
+    input: z
+      .object({
+        limit: z.number().int().min(1).max(48).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z.object({ frames: z.array(frameSchema) }).strict(),
   },
   /** Enqueue a render. Returns immediately with the look id. */
@@ -411,21 +427,34 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         scope: z.enum(["changed", "all"]).optional(),
-        device: z.string().optional(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        device: z.string().max(128).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ lookId: z.string().nullable(), queued: z.number(), error: z.string().nullable() }).strict(),
   },
   /** The latest run for this scope, or the nothing-has-run-yet state. */
   stillsLatest: {
-    input: z.object({ lookId: z.string().optional() }).strict(),
+    input: z
+      .object({
+        lookId: z.string().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: lookSummarySchema,
   },
   /** One preview's frames over time, newest first. */
   stillsIdentityHistory: {
-    input: z.object({ identity: z.string(), limit: z.number().int().min(1).max(60).optional() }).strict(),
+    input: z
+      .object({
+        identity: z.string(),
+        limit: z.number().int().min(1).max(60).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z
       .object({
         identity: z.string(),
@@ -449,14 +478,22 @@ export const rpcContract = defineRpcContract({
       .object({
         lookId: z.string(),
         identity: z.string(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ ok: z.boolean() }).strict(),
   },
   baselineShow: {
-    input: z.null(),
+    input: z.union([
+      z.null(),
+      z
+        .object({
+          threadId: scopeHintId,
+          projectId: scopeHintId,
+        })
+        .strict(),
+    ]),
     output: z
       .object({
         lookId: z.string().nullable(),
@@ -471,8 +508,8 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         lookId: z.string(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ ok: z.boolean(), replaced: z.string().nullable() }).strict(),
@@ -480,8 +517,8 @@ export const rpcContract = defineRpcContract({
   baselineClear: {
     input: z
       .object({
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ ok: z.boolean() }).strict(),
@@ -496,8 +533,8 @@ export const rpcContract = defineRpcContract({
       .object({
         project: z.string().optional(),
         wait: z.boolean().optional(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: onboardPlanSchema,
@@ -506,8 +543,8 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         project: z.string().optional(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ written: z.array(z.string()), manualSteps: z.array(z.string()), error: z.string().nullable() }).strict(),
@@ -520,7 +557,7 @@ export const rpcContract = defineRpcContract({
    * never lie.
    */
   bannerState: {
-    input: z.object({ threadId: z.string().nullable() }).strict(),
+    input: z.object({ threadId: z.string().max(200).nullable() }).strict(),
     output: z
       .object({
         rows: z.array(
@@ -555,9 +592,7 @@ export const rpcContract = defineRpcContract({
       .strict(),
   },
   purgeApply: {
-    input: z
-      .object({ threadId: z.string().nullable().optional(), projectId: z.string().nullable().optional() })
-      .strict(),
+    input: z.object({ threadId: scopeHintId, projectId: scopeHintId }).strict(),
     output: z.object({ looks: z.number(), bytes: z.number() }).strict(),
   },
   /**

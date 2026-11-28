@@ -15,6 +15,7 @@
  * be under the cursor when a panel springs open.
  */
 import { useState } from "react";
+import { experimental_ImageLightbox as ImageLightbox } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
@@ -49,6 +50,7 @@ export function StillsPanel({
   baselineReplaces,
 }: StillsPanelProps) {
   const [showRekeyOnly, setShowRekeyOnly] = useState(false);
+  const [lightboxIdentity, setLightboxIdentity] = useState<string | null>(null);
 
   if (!isOnboarded) return <>{onboarding}</>;
   if (summary === null) return <div className="bbxs-skeleton m-4 h-40" aria-hidden />;
@@ -59,9 +61,15 @@ export function StillsPanel({
     (row) => row.status === "changed" || row.status === "layout-changed",
   );
   const visibleChanged = showRekeyOnly ? changed.filter((row) => !row.flaky) : changed;
+  const zoomableRows = visibleChanged.filter((row) => row.frame !== null);
+  const lightboxIndex =
+    lightboxIdentity === null
+      ? -1
+      : zoomableRows.findIndex((row) => row.identity === lightboxIdentity);
+  const lightboxRow = lightboxIndex >= 0 ? (zoomableRows[lightboxIndex] ?? null) : null;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="bbx-panel-container flex h-full min-h-0 flex-col">
       {/* Sticky, because it is the entire point of failure-first ordering. */}
       <div className="border-b px-4 py-3">
         <p className="text-sm font-medium text-balance">{summary.sentence}</p>
@@ -80,7 +88,12 @@ export function StillsPanel({
             {summary.progress?.total == null ? (
               // Indeterminate when the manifest gave no denominator, because a
               // determinate bar would be inventing one.
-              <div className="bbxs-comet h-1 w-full rounded-full" aria-label="Rendering" />
+              <div
+                role="progressbar"
+                aria-busy="true"
+                aria-label="Rendering previews"
+                className="bbxs-comet h-1 w-full rounded-full"
+              />
             ) : (
               <Progress
                 value={(summary.progress.done / Math.max(1, summary.progress.total)) * 100}
@@ -141,13 +154,14 @@ export function StillsPanel({
                   </Button>
                 ) : null}
               </SectionHeading>
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+              <div className="bbxs-stills-grid grid gap-3">
                 {visibleChanged.map((row) => (
                   <DiffTile
                     key={row.identity}
                     row={row}
                     onOpenFilmstrip={() => onOpenFilmstrip(row.identity)}
                     onAccept={() => onAcceptIdentity(row.identity)}
+                    onZoom={row.frame === null ? undefined : () => setLightboxIdentity(row.identity)}
                   />
                 ))}
               </div>
@@ -209,6 +223,32 @@ export function StillsPanel({
           </Tooltip>
         </div>
       </div>
+
+      <ImageLightbox
+        isOpen={lightboxRow !== null}
+        imageSrc={lightboxRow?.frame?.url ?? null}
+        imageAlt={lightboxRow ? fullName(lightboxRow) : ""}
+        title={
+          lightboxRow
+            ? `${fullName(lightboxRow)}${lightboxRow.diffRatio === null ? "" : ` (${formatRatio(lightboxRow.diffRatio)})`}`
+            : "Preview"
+        }
+        hasMultipleImages={zoomableRows.length > 1}
+        previousDisabled={lightboxIndex <= 0}
+        nextDisabled={lightboxIndex < 0 || lightboxIndex >= zoomableRows.length - 1}
+        navigationStatus={
+          lightboxIndex < 0 ? undefined : `${lightboxIndex + 1} / ${zoomableRows.length}`
+        }
+        onPrevious={() => {
+          if (lightboxIndex > 0) setLightboxIdentity(zoomableRows[lightboxIndex - 1]!.identity);
+        }}
+        onNext={() => {
+          if (lightboxIndex >= 0 && lightboxIndex + 1 < zoomableRows.length) {
+            setLightboxIdentity(zoomableRows[lightboxIndex + 1]!.identity);
+          }
+        }}
+        onClose={() => setLightboxIdentity(null)}
+      />
     </div>
   );
 }

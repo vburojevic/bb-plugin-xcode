@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { pickSimulator, udidFromDestination, type PickCandidate } from "../../src/sim/pick.js";
+import { latestBuildPerDevice } from "../../src/sim/rpc.js";
 
 const UDID = {
   a: "11111111-2222-3333-4444-555555555555",
@@ -144,5 +145,40 @@ describe("pickSimulator", () => {
     expect(picked?.reason).toBe("best-available");
     expect(picked?.device.booted).toBe(false);
     expect(picked?.because).toBe("the newest simulator available");
+  });
+
+  it("ignores remote-host build destinations when picking a local simulator", () => {
+    const picked = pickSimulator({
+      ...base,
+      candidates: [device(UDID.a, { booted: true }), device(UDID.b)],
+      threadId: "thr_1",
+      projectId: "p1",
+      hostId: null,
+      runs: [
+        {
+          destination: `id=${UDID.b}`,
+          startedAt: 9_000,
+          threadId: "thr_1",
+          projectId: "p1",
+          hostId: "host_remote_mac",
+        },
+        {
+          destination: `id=${UDID.a}`,
+          startedAt: 5_000,
+          threadId: "thr_1",
+          projectId: "p1",
+          hostId: null,
+        },
+      ],
+    });
+    expect(picked?.device.udid).toBe(UDID.a);
+    expect(picked?.reason).toBe("thread-build");
+
+    const latest = latestBuildPerDevice([
+      { destination: `id=${UDID.b}`, startedAt: 9_000, threadId: "thr_1", projectId: "p1", hostId: "host_remote_mac" },
+      { destination: `id=${UDID.a}`, startedAt: 5_000, threadId: "thr_1", projectId: "p1", hostId: null },
+    ]);
+    expect(latest.get(UDID.a)).toBe(5_000);
+    expect(latest.has(UDID.b)).toBe(false);
   });
 });

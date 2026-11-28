@@ -16,7 +16,13 @@
  * **Remote viewing stays in bb.** The CLI never opens, shares, or returns a
  * simulator network endpoint. The main bb panel owns that surface.
  */
-import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
+import {
+  cliCommand,
+  defineCli,
+  PLUGIN_CLI_OUTPUT_MAX_BYTES,
+  type PluginCliCommand,
+  type PluginCliContext,
+} from "@get-bb/plugin-sdk";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { assertConfinedFsPath } from "../build-security.js";
@@ -55,35 +61,6 @@ export function fit(text: string): string {
 
 function json(value: unknown): CliResult {
   return { exitCode: 0, stdout: fit(`${JSON.stringify(value, null, 2)}\n`) };
-}
-
-function wantsJson(argv: readonly string[]): boolean {
-  return argv.includes("--json");
-}
-
-/** `--flag value` and `--flag=value`, both. */
-export function flagValue(argv: readonly string[], name: string): string | null {
-  const long = `--${name}`;
-  for (let i = 0; i < argv.length; i += 1) {
-    const entry = argv[i]!;
-    if (entry === long) return argv[i + 1] ?? null;
-    if (entry.startsWith(`${long}=`)) return entry.slice(long.length + 1);
-  }
-  return null;
-}
-
-export function positionals(argv: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 1; i < argv.length; i += 1) {
-    const entry = argv[i]!;
-    if (entry.startsWith("--")) {
-      // `--flag value` consumes the next token unless it is itself a flag.
-      if (!entry.includes("=") && argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) i += 1;
-      continue;
-    }
-    out.push(entry);
-  }
-  return out;
 }
 
 export const CLI_COMMANDS = [
@@ -222,60 +199,242 @@ async function scopedLook(ctx: Ctx, lookId: string): Promise<ReturnType<typeof g
 const NO_INVOCATION_SCOPE =
   "Run this command from the bb thread checkout whose simulator data you want to access.\n";
 
-export function makeCli(base: Ctx) {
-  return async function run(argv: string[], cliCtx: CliContext): Promise<CliResult> {
+export function makeCliCommands(base: Ctx): Record<string, PluginCliCommand> {
+  const gated = (
+    name: string,
+    handler: (ctx: Ctx, cliCtx: CliContext) => Promise<CliResult> | CliResult,
+    cliCtx: CliContext,
+  ): Promise<CliResult> | CliResult => {
     const ctx = forInvocation(base, cliCtx);
-    const command = argv[0] ?? "";
-    if (!ctx.settings().allowAgentCapture && AGENT_CAPTURE_COMMANDS.has(command)) {
+    if (!ctx.settings().allowAgentCapture && AGENT_CAPTURE_COMMANDS.has(name)) {
       return {
         exitCode: 1,
         stderr:
           "Simulator agent access is disabled in Xcode plugin settings (allowAgentCapture). Use the human-owned panel instead.\n",
       };
     }
-    switch (command) {
-      case "doctor":
-        return doctor(ctx, argv);
-      case "status":
-        return status(ctx, argv);
-      case "devices":
-        return devices(ctx, argv);
-      case "live":
-        return live(ctx, argv);
-      case "shot":
-        return shot(ctx, argv, cliCtx);
-      case "drive":
-        return drive(ctx, argv, cliCtx);
-      case "stills":
-        return stills(ctx, argv, cliCtx);
-      case "onboard":
-        return onboard(ctx, argv, cliCtx);
-      case "look":
-        return look(ctx, argv);
-      case "history":
-        return history(ctx, argv);
-      case "baseline":
-        return baseline(ctx, argv, cliCtx);
-      case "purge":
-        return purge(ctx, argv, cliCtx);
-      case "demos":
-        return {
-          exitCode: 0,
-          stdout: `${DEMO_BANNER_STATES.join("\n")}\n\nbb xcode sim demo-banner <state>\n`,
-        };
-      case "demo-banner":
-        return demoBannerCommand(ctx, argv);
-      case "card":
-        return card(ctx, argv);
-      case "diff":
-        return diffRuns(ctx, argv);
-      case "":
-      case "--help":
-      case "-h":
+    return handler(ctx, cliCtx);
+  };
+
+  return {
+    doctor: cliCommand({
+      summary: "Every prerequisite, its state, and the fix",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      run({ options }, cliCtx) {
+        return gated("doctor", (ctx) => doctor(ctx, { json: Boolean(options.json) }), cliCtx);
+      },
+    }),
+    status: cliCommand({
+      summary: "Live device and current state",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      run({ options }, cliCtx) {
+        return gated("status", (ctx) => status(ctx, { json: Boolean(options.json) }), cliCtx);
+      },
+    }),
+    devices: cliCommand({
+      summary: "Simulators, marking booted and which is live",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      run({ options }, cliCtx) {
+        return gated("devices", (ctx) => devices(ctx, { json: Boolean(options.json) }), cliCtx);
+      },
+    }),
+    live: cliCommand({
+      summary: "Start or stop the live surface",
+      options: { stop: { type: "boolean", description: "Stop watching the live simulator." } },
+      positionals: [{ name: "device", description: "Simulator name or UDID" }],
+      run({ options, positionals: pos }, cliCtx) {
+        return gated(
+          "live",
+          (ctx) => live(ctx, { device: pos.device ?? null, stop: Boolean(options.stop) }),
+          cliCtx,
+        );
+      },
+    }),
+    shot: cliCommand({
+      summary: "Capture one frame",
+      options: {
+        out: { type: "string", description: "Checkout-relative output path for the JPEG." },
+        label: { type: "string", description: "Short name for the captured frame." },
+        json: { type: "boolean", description: "Output JSON." },
+      },
+      run({ options }, cliCtx) {
+        return gated(
+          "shot",
+          (ctx, c) =>
+            shot(
+              ctx,
+              {
+                out: options.out ?? null,
+                label: options.label ?? null,
+                json: Boolean(options.json),
+              },
+              c,
+            ),
+          cliCtx,
+        );
+      },
+    }),
+    drive: cliCommand({
+      summary: "Run a short sequence of gestures",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [{ name: "script", description: "Semicolon-separated drive script", variadic: true }],
+      passthrough: true,
+      run({ options, positionals: pos, passthrough }, cliCtx) {
+        const script = [...pos.script, ...passthrough].join(" ");
+        return gated("drive", (ctx, c) => drive(ctx, { script, json: Boolean(options.json) }, c), cliCtx);
+      },
+    }),
+    stills: cliCommand({
+      summary: "Render every SwiftUI preview and diff it against the last run",
+      options: { device: { type: "string", description: "Simulator name or UDID." } },
+      run({ options }, cliCtx) {
+        return gated("stills", (ctx, c) => stills(ctx, { device: options.device ?? null }, c), cliCtx);
+      },
+    }),
+    onboard: cliCommand({
+      summary: "Show the exact changes Stills needs without writing unless --apply is set",
+      options: {
+        apply: { type: "boolean", description: "Write create-only onboarding files after confirmation." },
+        project: { type: "string", description: "Checkout-relative Xcode project path." },
+        json: { type: "boolean", description: "Output JSON." },
+      },
+      run({ options }, cliCtx) {
+        return gated(
+          "onboard",
+          (ctx, c) =>
+            onboard(
+              ctx,
+              {
+                apply: Boolean(options.apply),
+                project: options.project ?? null,
+                json: Boolean(options.json),
+              },
+              c,
+            ),
+          cliCtx,
+        );
+      },
+    }),
+    look: cliCommand({
+      summary: "One run's verdict",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [{ name: "lookId", description: "Run id to inspect" }],
+      run({ options, positionals: pos }, cliCtx) {
+        return gated("look", (ctx) => look(ctx, { lookId: pos.lookId, json: Boolean(options.json) }), cliCtx);
+      },
+    }),
+    history: cliCommand({
+      summary: "One preview's frames over time, with commits",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [{ name: "identity", description: "Preview identity" }],
+      run({ options, positionals: pos }, cliCtx) {
+        return gated(
+          "history",
+          (ctx) => history(ctx, { identity: pos.identity, json: Boolean(options.json) }),
+          cliCtx,
+        );
+      },
+    }),
+    baseline: cliCommand({
+      summary: "Show, set or clear the baseline",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [
+        { name: "action", description: "show, set, or clear" },
+        { name: "lookId", description: "Run id when action is set" },
+      ],
+      run({ options, positionals: pos }, cliCtx) {
+        return gated(
+          "baseline",
+          (ctx, c) =>
+            baseline(
+              ctx,
+              {
+                action: pos.action ?? "show",
+                lookId: pos.lookId,
+                json: Boolean(options.json),
+              },
+              c,
+            ),
+          cliCtx,
+        );
+      },
+    }),
+    purge: cliCommand({
+      summary: "Report and then remove every frame this plugin has stored",
+      options: {
+        "dry-run": { type: "boolean", description: "Report stored usage without removing anything." },
+        json: { type: "boolean", description: "Output JSON." },
+      },
+      run({ options }, cliCtx) {
+        return gated(
+          "purge",
+          (ctx, c) =>
+            purge(ctx, { dryRun: Boolean(options["dry-run"]), json: Boolean(options.json) }, c),
+          cliCtx,
+        );
+      },
+    }),
+    demos: cliCommand({
+      summary: "List the demo states this plugin can render with no hardware",
+      run(_input, cliCtx) {
+        return gated(
+          "demos",
+          () => ({
+            exitCode: 0,
+            stdout: `${DEMO_BANNER_STATES.join("\n")}\n\nbb xcode sim demo-banner <state>\n`,
+          }),
+          cliCtx,
+        );
+      },
+    }),
+    "demo-banner": cliCommand({
+      summary: "Render one demo banner in this thread's composer for five minutes",
+      positionals: [{ name: "state", description: "Demo banner state name or off" }],
+      run({ positionals: pos }, cliCtx) {
+        return gated("demo-banner", (ctx) => demoBannerCommand(ctx, { state: pos.state }), cliCtx);
+      },
+    }),
+    card: cliCommand({
+      summary: "Print the canonical directive for a run",
+      positionals: [{ name: "lookId", description: "Run id" }],
+      run({ positionals: pos }, cliCtx) {
+        return gated("card", (ctx) => card(ctx, { lookId: pos.lookId }), cliCtx);
+      },
+    }),
+    diff: cliCommand({
+      summary: "Compare two runs",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [
+        { name: "lookA", description: "Base run id" },
+        { name: "lookB", description: "Head run id" },
+      ],
+      run({ options, positionals: pos }, cliCtx) {
+        return gated(
+          "diff",
+          (ctx) => diffRuns(ctx, { lookA: pos.lookA, lookB: pos.lookB, json: Boolean(options.json) }),
+          cliCtx,
+        );
+      },
+    }),
+  };
+}
+
+export function makeCli(base: Ctx, prebuiltCommands?: Record<string, PluginCliCommand>) {
+  const commands = prebuiltCommands ?? makeCliCommands(base);
+  const defined = defineCli({
+    name: "sim",
+    summary: "Look at, and touch, an iOS simulator.",
+    root: cliCommand({
+      summary: "Show simulator command usage",
+      run() {
         return { exitCode: 0, stdout: usage() };
-      default:
-        return { exitCode: 2, stderr: `Unknown command "${command}".\n\n${usage()}` };
-    }
+      },
+    }),
+    commands,
+    usageErrorExitCode: 2,
+  });
+  return async function run(argv: string[], cliCtx: CliContext): Promise<CliResult> {
+    return defined.run(argv, cliCtx as PluginCliContext);
   };
 }
 
@@ -285,10 +444,10 @@ function usage(): string {
   return `Look at, and touch, an iOS simulator.\n\n${lines.join("\n")}\n`;
 }
 
-async function doctor(ctx: Ctx, argv: string[]): Promise<CliResult> {
+async function doctor(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
   const preflight = await ctx.refreshPreflight();
   const overall = overallState(preflight.probes);
-  if (wantsJson(argv)) {
+  if (opts.json) {
     return json({
       overall,
       probes: preflight.probes,
@@ -312,7 +471,7 @@ async function doctor(ctx: Ctx, argv: string[]): Promise<CliResult> {
   return { exitCode: overall === "blocked" ? 1 : 0, stdout: fit(`${headline}\n\n${lines.join("\n\n")}\n`) };
 }
 
-async function status(ctx: Ctx, argv: string[]): Promise<CliResult> {
+async function status(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
   const state = ctx.live.state();
   const payload = {
     live: {
@@ -322,7 +481,7 @@ async function status(ctx: Ctx, argv: string[]): Promise<CliResult> {
       foregroundBundleId: state.foregroundBundleId,
     },
   };
-  if (wantsJson(argv)) return json(payload);
+  if (opts.json) return json(payload);
 
   const device = state.device;
   const liveLine =
@@ -338,7 +497,7 @@ async function status(ctx: Ctx, argv: string[]): Promise<CliResult> {
   return { exitCode: 0, stdout: fit(`${liveLine}\n`) };
 }
 
-async function devices(ctx: Ctx, argv: string[]): Promise<CliResult> {
+async function devices(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
   let result: Awaited<ReturnType<Ctx["live"]["devices"]>>;
   try {
     result = await ctx.live.devices();
@@ -349,7 +508,7 @@ async function devices(ctx: Ctx, argv: string[]): Promise<CliResult> {
       stderr: `Xcode Simulators could not ask about simulators — ${detail}\n`,
     };
   }
-  if (wantsJson(argv)) return json(result);
+  if (opts.json) return json(result);
   if (result.devices.length === 0) {
     return { exitCode: 0, stdout: "No simulators are installed.\n" };
   }
@@ -368,12 +527,12 @@ async function devices(ctx: Ctx, argv: string[]): Promise<CliResult> {
   return { exitCode: 0, stdout: fit(`${rows.join("\n")}\n`) };
 }
 
-async function live(ctx: Ctx, argv: string[]): Promise<CliResult> {
-  if (argv.includes("--stop")) {
+async function live(ctx: Ctx, opts: { device: string | null; stop: boolean }): Promise<CliResult> {
+  if (opts.stop) {
     await ctx.live.stop();
     return { exitCode: 0, stdout: "Stopped watching.\n" };
   }
-  const wanted = positionals(argv)[0] ?? null;
+  const wanted = opts.device;
   const state = await ctx.live.start(wanted);
   if (state.device === null) {
     return {
@@ -403,9 +562,12 @@ async function live(ctx: Ctx, argv: string[]): Promise<CliResult> {
  * `PLUGIN_CLI_OUTPUT_MAX_BYTES`, and the host rejects an oversize result
  * atomically rather than clipping it.
  */
-async function shot(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliResult> {
-  const label = flagValue(argv, "label");
-  const out = flagValue(argv, "out");
+async function shot(
+  ctx: Ctx,
+  opts: { out: string | null; label: string | null; json: boolean },
+  cliCtx: CliContext,
+): Promise<CliResult> {
+  const { label, out } = opts;
 
   let output: { path: string; rootPath: string } | null = null;
   if (out !== null) {
@@ -471,7 +633,7 @@ async function shot(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliRe
     if (written.ok) {
       return {
         exitCode: 0,
-        stdout: wantsJson(argv)
+        stdout: opts.json
           ? `${JSON.stringify({ ...result, out: written.path }, null, 2)}\n`
           : `${result.summary}\nWrote ${written.path}\n`,
       };
@@ -479,7 +641,7 @@ async function shot(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliRe
     return { exitCode: 1, stderr: `${written.reason}\n` };
   }
 
-  if (wantsJson(argv)) return json(result);
+  if (opts.json) return json(result);
   return { exitCode: 0, stdout: `${result.summary}\nSaved as ${result.identity}.\n` };
 }
 
@@ -491,8 +653,12 @@ async function shot(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliRe
  * parse failure names the statement it failed on, because a script that fails
  * on step four should not read as a script that failed.
  */
-async function drive(ctx: Ctx, argv: string[], cliCtx: CliContext = {}): Promise<CliResult> {
-  const script = positionals(argv).join(" ");
+async function drive(
+  ctx: Ctx,
+  opts: { script: string; json: boolean },
+  cliCtx: CliContext = {},
+): Promise<CliResult> {
+  const { script } = opts;
   if (script.trim() === "") {
     return {
       exitCode: 2,
@@ -520,7 +686,7 @@ async function drive(ctx: Ctx, argv: string[], cliCtx: CliContext = {}): Promise
   // threads driving via the CLI were re-entrant to each other and interleaved
   // gestures — the precise failure the lease exists to prevent — and a thread
   // already holding the lease through simulator_drive was refused its own CLI.
-  const lease = ctx.leases.acquire(cliCtx.threadId ?? null);
+  const lease = ctx.leases.acquire(cliCtx.threadId ?? null, device.udid);
   if (!lease.ok) return { exitCode: 1, stderr: `${lease.reason}\n` };
 
   const resolver = makeResolver(ctx, device.udid);
@@ -553,20 +719,20 @@ async function drive(ctx: Ctx, argv: string[], cliCtx: CliContext = {}): Promise
     lease.release();
   }
 
-  if (wantsJson(argv)) return json({ steps: log });
+  if (opts.json) return json({ steps: log });
   return { exitCode: 0, stdout: fit(`${log.join("\n")}\n`) };
 }
 
 async function stills(
   ctx: Ctx,
-  argv: string[],
+  opts: { device: string | null },
   cliCtx: CliContext,
 ): Promise<CliResult> {
   if ((await ctx.scopeForThread(null)) === null) {
     return { exitCode: 1, stderr: NO_INVOCATION_SCOPE };
   }
   const handlers = makeRpcHandlers(ctx);
-  const device = flagValue(argv, "device");
+  const { device } = opts;
   const result = await handlers.stillsRun({
     ...(device === null ? {} : { device }),
     ...(cliCtx.threadId === undefined ? {} : { threadId: cliCtx.threadId }),
@@ -587,14 +753,14 @@ async function stills(
  */
 async function onboard(
   ctx: Ctx,
-  argv: string[],
+  opts: { apply: boolean; project: string | null; json: boolean },
   cliCtx: CliContext,
 ): Promise<CliResult> {
   const handlers = makeRpcHandlers(ctx);
-  const project = flagValue(argv, "project");
+  const { project } = opts;
   const plan = await handlers.onboardPlan(project === null ? { wait: true } : { project, wait: true });
 
-  if (wantsJson(argv)) return json(plan);
+  if (opts.json) return json(plan);
 
   const lines: string[] = [];
   if (plan.checkoutElsewhere !== null) {
@@ -626,7 +792,7 @@ async function onboard(
   }
   for (const done of plan.alreadyDone) lines.push(`already done: ${done}`);
 
-  if (!argv.includes("--apply")) {
+  if (!opts.apply) {
     if (plan.files.length > 0) {
       lines.push("", "Files it would write:");
       for (const file of plan.files) {
@@ -657,9 +823,9 @@ async function onboard(
   return { exitCode: 0, stdout: fit(`${lines.join("\n")}\n`) };
 }
 
-async function look(ctx: Ctx, argv: string[]): Promise<CliResult> {
+async function look(ctx: Ctx, opts: { lookId: string | undefined; json: boolean }): Promise<CliResult> {
   const handlers = makeRpcHandlers(ctx);
-  const lookId = positionals(argv)[0];
+  const { lookId } = opts;
   if (lookId !== undefined && (await scopedLook(ctx, lookId)) === null) {
     return { exitCode: 1, stderr: `No run called ${lookId}.\n` };
   }
@@ -667,7 +833,7 @@ async function look(ctx: Ctx, argv: string[]): Promise<CliResult> {
     return { exitCode: 1, stderr: NO_INVOCATION_SCOPE };
   }
   const summary = await handlers.stillsLatest(lookId === undefined ? {} : { lookId });
-  if (wantsJson(argv)) return json(summary);
+  if (opts.json) return json(summary);
   if (summary.lookId === null) return { exitCode: 0, stdout: "Nothing has run yet.\n" };
 
   const lines = [summary.sentence];
@@ -685,8 +851,11 @@ async function look(ctx: Ctx, argv: string[]): Promise<CliResult> {
   return { exitCode: 0, stdout: fit(`${lines.join("\n")}\n`) };
 }
 
-async function history(ctx: Ctx, argv: string[]): Promise<CliResult> {
-  const identity = positionals(argv)[0];
+async function history(
+  ctx: Ctx,
+  opts: { identity: string | undefined; json: boolean },
+): Promise<CliResult> {
+  const { identity } = opts;
   if (identity === undefined) {
     return { exitCode: 2, stderr: "Which preview? Try: bb xcode sim history preview:MyApp_LoginView.swift_Dark.png\n" };
   }
@@ -695,7 +864,7 @@ async function history(ctx: Ctx, argv: string[]): Promise<CliResult> {
   }
   const handlers = makeRpcHandlers(ctx);
   const result = await handlers.stillsIdentityHistory({ identity });
-  if (wantsJson(argv)) return json(result);
+  if (opts.json) return json(result);
   if (result.entries.length === 0) {
     return { exitCode: 0, stdout: `No kept run has rendered ${identity}.\n` };
   }
@@ -708,16 +877,16 @@ async function history(ctx: Ctx, argv: string[]): Promise<CliResult> {
 
 async function baseline(
   ctx: Ctx,
-  argv: string[],
+  opts: { action: string; lookId: string | undefined; json: boolean },
   cliCtx: CliContext,
 ): Promise<CliResult> {
   const handlers = makeRpcHandlers(ctx);
-  const sub = positionals(argv)[0] ?? "show";
+  const sub = opts.action;
   const scope = await ctx.scopeForThread(null);
   if (scope === null) return { exitCode: 1, stderr: NO_INVOCATION_SCOPE };
   if (sub === "show") {
     const current = await handlers.baselineShow();
-    if (wantsJson(argv)) return json(current);
+    if (opts.json) return json(current);
     if (current.lookId === null) {
       return { exitCode: 0, stdout: "No baseline. Runs compare against the previous run.\n" };
     }
@@ -742,7 +911,7 @@ async function baseline(
     return { exitCode: 0, stdout: "Cleared. Runs now compare against the previous run.\n" };
   }
   if (sub === "set") {
-    const lookId = positionals(argv)[1];
+    const { lookId } = opts;
     if (lookId === undefined) return { exitCode: 2, stderr: "Which run? bb xcode sim baseline set <lookId>\n" };
     if ((await scopedLook(ctx, lookId)) === null) {
       return { exitCode: 1, stderr: `No run called ${lookId}.\n` };
@@ -775,8 +944,8 @@ async function baseline(
  * This exists so a model never hand-writes one: a directive with a mistyped id
  * renders as its own source text in someone's transcript, forever.
  */
-async function card(ctx: Ctx, argv: string[]): Promise<CliResult> {
-  const lookId = positionals(argv)[0];
+async function card(ctx: Ctx, opts: { lookId: string | undefined }): Promise<CliResult> {
+  const { lookId } = opts;
   if (lookId === undefined) return { exitCode: 2, stderr: "Which run? bb xcode sim card <lookId>\n" };
   if (!LOOK_ID_PATTERN.test(lookId)) {
     return { exitCode: 2, stderr: `"${lookId}" is not a run id.\n` };
@@ -793,8 +962,11 @@ async function card(ctx: Ctx, argv: string[]): Promise<CliResult> {
  * neither is the baseline — and it never writes a verdict row, because a
  * comparison someone asked for by hand is not a run's truth.
  */
-async function diffRuns(ctx: Ctx, argv: string[]): Promise<CliResult> {
-  const [a, b] = positionals(argv);
+async function diffRuns(
+  ctx: Ctx,
+  opts: { lookA: string | undefined; lookB: string | undefined; json: boolean },
+): Promise<CliResult> {
+  const { lookA: a, lookB: b } = opts;
   if (a === undefined || b === undefined) {
     return { exitCode: 2, stderr: "bb xcode sim diff <lookA> <lookB>\n" };
   }
@@ -825,7 +997,7 @@ async function diffRuns(ctx: Ctx, argv: string[]): Promise<CliResult> {
   }
   rows.sort((x, y) => x.identity.localeCompare(y.identity));
 
-  if (wantsJson(argv)) return json({ base: lookA.id, head: lookB.id, rows });
+  if (opts.json) return json({ base: lookA.id, head: lookB.id, rows });
   const interesting = rows.filter((row) => row.status !== "unchanged");
   if (interesting.length === 0) {
     return { exitCode: 0, stdout: `${rows.length} previews, all identical.\n` };
@@ -845,14 +1017,18 @@ async function diffRuns(ctx: Ctx, argv: string[]): Promise<CliResult> {
  * and a command that deletes without first saying how much is a command people
  * learn not to run.
  */
-async function purge(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliResult> {
+async function purge(
+  ctx: Ctx,
+  opts: { dryRun: boolean; json: boolean },
+  cliCtx: CliContext,
+): Promise<CliResult> {
   const handlers = makeRpcHandlers(ctx);
   const preview = await handlers.purgePreview();
-  if (wantsJson(argv)) return json(preview);
+  if (opts.json) return json(preview);
   if (preview.looks === 0) {
     return { exitCode: 0, stdout: "Nothing stored. There is nothing to purge.\n" };
   }
-  if (argv.includes("--dry-run")) {
+  if (opts.dryRun) {
     return {
       exitCode: 0,
       stdout: `${preview.sentence}\n${preview.looks} run(s) across ${preview.scopes} project(s). Nothing has been removed.\n`,
@@ -886,8 +1062,8 @@ async function purge(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliR
  * ones you cannot produce on demand — so this produces them. It expires on its
  * own after five minutes, because a demo left on is a lie.
  */
-function demoBannerCommand(ctx: Ctx, argv: string[]): CliResult {
-  const state = positionals(argv)[0];
+function demoBannerCommand(ctx: Ctx, opts: { state: string | undefined }): CliResult {
+  const { state } = opts;
   if (state === undefined) {
     return { exitCode: 2, stderr: `Which one? ${DEMO_BANNER_STATES.join(", ")}\n` };
   }

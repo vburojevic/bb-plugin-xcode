@@ -4,6 +4,7 @@
  * before the answer to "did it fail?".
  */
 
+import { experimental_FileLink as FileLink } from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
@@ -14,6 +15,8 @@ import {
   formatDuration,
   basename,
   formatLocation,
+  isSafeLineNumber,
+  isSafePosixHostPath,
   kindLabel,
   phaseLabel,
 } from "./format";
@@ -26,12 +29,15 @@ export function RunDetail({
   findings,
   failedTests,
   recordedSnapshots = 0,
+  fileHostId = null,
 }: {
   run: RunDto;
   findings: ChatStatus["findings"];
   failedTests: ChatStatus["failedTests"];
   /** Baselines written in record mode — an outcome, not a failure. */
   recordedSnapshots?: number;
+  /** Host id for clickable `experimental_FileLink` targets on findings. */
+  fileHostId?: string | null;
 }) {
   const live = isLive(run);
   const problems = findings.length > 0 || failedTests.length > 0;
@@ -177,19 +183,45 @@ export function RunDetail({
         <>
           <Separator className="my-1.5" />
           <ul className="space-y-1">
-            {findings.map((finding, index) => (
-              <li
-                key={`f${index}`}
-                className="bbx-status-fail flex items-baseline gap-2 text-[11px]"
-              >
-                <span className="bbx-text shrink-0 font-mono font-medium">
-                  {formatLocation(finding.filePath, finding.line) ?? "error"}
-                </span>
-                <span className="min-w-0 truncate text-muted-foreground">
-                  {finding.message}
-                </span>
-              </li>
-            ))}
+            {findings.map((finding, index) => {
+              const location = formatLocation(finding.filePath, finding.line);
+              const safePath = isSafePosixHostPath(finding.filePath)
+                ? finding.filePath
+                : null;
+              const canLink = Boolean(location && fileHostId && safePath);
+              return (
+                <li
+                  key={`f${index}`}
+                  className="bbx-status-fail flex items-baseline gap-2 text-[11px]"
+                >
+                  {canLink ? (
+                    <FileLink
+                      target={{
+                        kind: "host",
+                        hostId: fileHostId!,
+                        path: safePath!,
+                      }}
+                      location={
+                        isSafeLineNumber(finding.line)
+                          ? { kind: "line", line: finding.line, column: null }
+                          : null
+                      }
+                      title={safePath!}
+                      className="bbx-text shrink-0 font-mono font-medium underline-offset-2 hover:underline"
+                    >
+                      {location}
+                    </FileLink>
+                  ) : (
+                    <span className="bbx-text shrink-0 font-mono font-medium">
+                      {location ?? "error"}
+                    </span>
+                  )}
+                  <span className="min-w-0 truncate text-muted-foreground">
+                    {finding.message}
+                  </span>
+                </li>
+              );
+            })}
             {failedTests.map((test, index) => (
               <li
                 key={`t${index}`}

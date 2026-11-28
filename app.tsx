@@ -26,12 +26,22 @@ import "./app.css";
 
 import { XcodeActivityBanner } from "./app/ActivityBanner";
 import { PanelHeader, PanelRoot } from "./app/PanelRoot";
+import {
+  XcodeThreadRowBadge,
+  useXcodeThreadRowMetadata,
+} from "./app/ThreadRowMetadata";
 
 import { StillsDirective } from "./app/sim/StillsDirective";
 import { ActivityBanner as SimulatorBanner } from "./app/sim/ActivityBanner";
 import { ServerConfirm } from "./app/sim/ServerConfirm";
 import { ThreadSimulator } from "./app/sim/ThreadSimulator";
 import { PANEL_PATH } from "./app/sim/route";
+
+const SIMULATOR_TAB = {
+  id: "simulator",
+  context: { kind: "thread" as const },
+  availability: "action" as const,
+};
 
 export default definePluginApp((app) => {
   /**
@@ -59,13 +69,38 @@ export default definePluginApp((app) => {
    * host's padded scroll container.
    */
   app.slots.experimental_tab({
-    context: { kind: "thread" },
-    availability: "action",
-    id: "simulator",
+    ...SIMULATOR_TAB,
     title: "Open simulator",
     icon: "Smartphone",
     layout: "flush",
     component: ThreadSimulator,
+  });
+
+  app.commands.register({
+    id: "toggle-simulator",
+    title: "Toggle Simulator side panel",
+    isAvailable: (context) => context.threadId !== null,
+    run: (context) => {
+      context.experimental_panel.toggleTab({ tab: SIMULATOR_TAB });
+    },
+  });
+
+  app.commands.register({
+    id: "open-simulator",
+    title: "Open Simulator for this thread",
+    isAvailable: (context) => context.threadId !== null,
+    run: (context) => {
+      context.experimental_panel.openTab({ tab: SIMULATOR_TAB });
+    },
+  });
+
+  // Compact active/failed build badge on sidebar thread rows, loaded in one
+  // batched `threadStatuses` RPC for the whole list.
+  app.slots.experimental_threadRowMetadata({
+    id: "xcode-build-status",
+    order: 30,
+    useData: useXcodeThreadRowMetadata,
+    component: XcodeThreadRowBadge,
   });
 
   // `::xcode-simulators{look="lk_…"}` — a deliberate record with no dismiss
@@ -76,6 +111,7 @@ export default definePluginApp((app) => {
 
   app.composer.customize({
     id: "simulators",
+    scopes: ["thread"],
     banners: [{ id: "sim-activity", component: SimulatorBanner, chrome: "bare" }],
   });
 

@@ -78,6 +78,8 @@ export type ChatStatus = {
     branch: string | null;
     worktree: string | null;
   } | null;
+  /** Host id for clickable `experimental_FileLink` targets on findings. */
+  fileHostId?: string | null;
   findings: Array<{
     severity: "error" | "warning" | "analyzer";
     message: string;
