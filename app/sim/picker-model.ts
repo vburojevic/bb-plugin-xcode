@@ -109,11 +109,16 @@ export function compareDeviceNames(a: string, b: string): number {
 
 const PLATFORM_ORDER = ["iOS", "iPadOS", "tvOS", "watchOS", "visionOS", "unknown"];
 
+function platformRank(platform: string | undefined): number {
+  const index = PLATFORM_ORDER.indexOf(platform ?? "unknown");
+  return index === -1 ? PLATFORM_ORDER.length : index;
+}
+
 function compareGroups(a: RuntimeGroup, b: RuntimeGroup): number {
   const [platformA, versionA = ""] = a.label.split(" ");
   const [platformB, versionB = ""] = b.label.split(" ");
   if (platformA !== platformB) {
-    return PLATFORM_ORDER.indexOf(platformA ?? "unknown") - PLATFORM_ORDER.indexOf(platformB ?? "unknown");
+    return platformRank(platformA) - platformRank(platformB);
   }
   // Numeric, descending: 26.10 above 26.5, both above 18.4.
   return versionB.localeCompare(versionA, undefined, { numeric: true });
@@ -136,7 +141,7 @@ export function sectionDevices(
     .sort(compareByNameWithin);
 
   const recentRows = usable
-    .filter((device) => !booted.has(device.udid))
+    .filter((device) => !booted.has(device.udid) && device.state !== "Booting")
     .map((device) => ({ device, at: lastUsedAt(device) }))
     .filter((entry): entry is { device: PickerDevice; at: number } => entry.at !== null)
     .filter((entry) => options.now - entry.at < RECENT_WINDOW_MS)

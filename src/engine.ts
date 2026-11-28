@@ -1248,6 +1248,12 @@ export class Engine {
         classified.map((test) => ({ ...test, runId: target.id })),
       );
       target.detailed = true;
+    } else if (tests && !build) {
+      target.testTotal = 0;
+      target.testFailed = 0;
+      target.testSkipped = tests.skipped;
+      target.destination ??= tests.destination;
+      target.detailed = true;
     }
 
     // Same rule as the manifest fold: a bundle written by one action of a

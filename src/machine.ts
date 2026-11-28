@@ -125,6 +125,8 @@ export class LocalMachine implements MachineIO {
       /** xcresulttool, resolved once and shared with the overview. */
       resolveTool(): Promise<string | null>;
       observer?: ProcessObserver;
+      /** Oldest manifest entry worth folding (matches retention cutoff). */
+      notBefore?: () => number | null;
     },
   ) {
     this.observer = deps.observer ?? new ProcessObserver();
@@ -159,11 +161,11 @@ export class LocalMachine implements MachineIO {
     return found;
   }
 
-  /** Reads every manifest every time, as this machine always has. */
   async readManifests(
     roots: ReadonlyArray<{ path: string; ifModifiedSince: number | null }>,
     signal?: AbortSignal,
   ): Promise<RootManifests[]> {
+    const notBefore = this.deps.notBefore?.() ?? null;
     const out: RootManifests[] = [];
     for (const { path: root } of roots) {
       if (signal?.aborted) break;
@@ -176,7 +178,11 @@ export class LocalMachine implements MachineIO {
         } catch {
           continue;
         }
-        domains.push({ kind: domain.kind, mtimeMs: null, entries: parseManifest(xml) });
+        const entries = parseManifest(xml).filter(
+          (entry) =>
+            notBefore === null || entry.startedAt === null || entry.startedAt >= notBefore,
+        );
+        domains.push({ kind: domain.kind, mtimeMs: null, entries });
       }
       out.push({ root, workspace: await this.workspaceOf(root), domains });
     }

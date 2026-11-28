@@ -6,6 +6,7 @@
  * there is deliberately no toast, because the frame appearing where frames live
  * is a better confirmation than a notification that covers it.
  */
+import { useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatAgo } from "../../src/sim/format.js";
@@ -39,6 +40,7 @@ export function describeFrame(frame: StripFrame, now: number): string {
 }
 
 export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
+  const [brokenIds, setBrokenIds] = useState<ReadonlySet<string>>(() => new Set());
   if (frames.length === 0) return null;
 
   return (
@@ -54,7 +56,7 @@ export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
                   onClick={() => onOpen?.(frame)}
                   aria-label={describeFrame(frame, now)}
                 >
-                  {frame.thumbUrl === null ? (
+                  {frame.thumbUrl === null || brokenIds.has(frame.id) ? (
                     // No thumbnail is a degraded grid, not a broken one: the
                     // full frame is always there.
                     <span
@@ -68,6 +70,9 @@ export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
                       src={frame.thumbUrl}
                       alt=""
                       loading="lazy"
+                      onError={() =>
+                        setBrokenIds((prev) => new Set([...prev, frame.id]))
+                      }
                       className="h-16 w-auto"
                       // A dynamic ratio is an inline style: a build-time
                       // utility cannot be computed at runtime anyway.

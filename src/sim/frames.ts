@@ -338,6 +338,11 @@ export function updateLook(db: Db, lookId: string, patch: LookPatch): void {
   db.prepare(`UPDATE looks SET ${sets.join(", ")} WHERE id = @id`).run(params);
 }
 
+export function addLookBytes(db: Db, lookId: string, delta: number): void {
+  if (delta <= 0) return;
+  db.prepare(`UPDATE looks SET bytes_total = bytes_total + ? WHERE id = ?`).run(delta, lookId);
+}
+
 /** Merge into `meta_json` rather than replacing it, so two writers cannot erase each other. */
 export function mergeLookMeta(db: Db, lookId: string, patch: LookMeta): void {
   const row = db.prepare(`SELECT meta_json FROM looks WHERE id = ?`).get(lookId) as
@@ -678,9 +683,21 @@ export function clearIdentityBaselines(db: Db, scopeKey: string, deviceKey: stri
 // ---------------------------------------------------------------------------
 
 export function linkThread(db: Db, threadId: string, lookId: string, at: number): void {
-  db.prepare(
-    `INSERT OR IGNORE INTO thread_links (thread_id, look_id, linked_at) VALUES (?, ?, ?)`,
-  ).run(threadId, lookId, at);
+  const replace = db.transaction(() => {
+    db.prepare(`DELETE FROM thread_links WHERE thread_id = ? AND look_id != ?`).run(
+      threadId,
+      lookId,
+    );
+    db.prepare(
+      `INSERT INTO thread_links (thread_id, look_id, linked_at) VALUES (?, ?, ?)
+       ON CONFLICT(thread_id, look_id) DO UPDATE SET linked_at = excluded.linked_at`,
+    ).run(threadId, lookId, at);
+  });
+  replace();
+}
+
+export function unlinkThread(db: Db, threadId: string): void {
+  db.prepare(`DELETE FROM thread_links WHERE thread_id = ?`).run(threadId);
 }
 
 export interface ThreadLink {

@@ -28,6 +28,7 @@
  */
 
 import { spawn as nodeSpawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
 import {
   mkdir,
@@ -40,6 +41,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 import { confinedBuildCwd, validateBuildArguments } from "../build-security";
 import { curatedChildEnv } from "../child-env";
@@ -280,6 +282,7 @@ export class HostBuilds {
    * without one.
    */
   private readonly slots = new Set<string>();
+  private readonly escalationTimers = new Set<ReturnType<typeof setTimeout>>();
   private adopted: Promise<void> | null = null;
   private tool: Promise<string | null> | null = null;
   private disposed = false;
@@ -521,25 +524,41 @@ export class HostBuilds {
    * opening an open gate is a no-op, so every path that loads a record runs
    * this rather than guessing which ones a crash could have interrupted.
    */
-  private async resumeGate(record: BuildRecord): Promise<void> {
+  private async resumeGate(record: BuildRecord, hooks: WorkerHooks | null): Promise<void> {
     if (await exists(record.readyPath)) return;
     if (await this.readExit(record)) return;
     if ((await this.liveness(record)) !== "alive") return;
+    const hadSlot = this.slots.has(record.buildId);
     if (!this.claimSlot(record.buildId)) return;
     await openGate(record);
     this.deps.log?.(`opened the gate of recorded build ${record.buildId}`);
+    if (hooks !== null) {
+      this.watch(record, hooks);
+    } else if (!hadSlot && !this.watches.has(record.buildId)) {
+      this.slots.delete(record.buildId);
+    }
   }
 
   /** The build's record, recovering one from a launch intent when needed. */
   private async recordFor(buildId: string, hooks: WorkerHooks | null): Promise<BuildRecord | null> {
     const record = await this.loadRecord(buildId);
     if (record) {
-      await this.resumeGate(record);
+      await this.resumeGate(record, hooks);
       return record;
     }
+    const hadSlot = this.slots.has(buildId);
     const recovered = await this.recover(buildId);
-    if (recovered.kind !== "record") return null;
-    if (hooks && !(await this.readExit(recovered.record))) this.watch(recovered.record, hooks);
+    if (recovered.kind !== "record") {
+      if (hooks === null && !hadSlot && !this.watches.has(buildId) && !this.pendingStarts.has(buildId)) {
+        this.slots.delete(buildId);
+      }
+      return null;
+    }
+    if (hooks && !(await this.readExit(recovered.record))) {
+      this.watch(recovered.record, hooks);
+    } else if (!hadSlot && !this.watches.has(buildId)) {
+      this.slots.delete(buildId);
+    }
     return recovered.record;
   }
 
@@ -574,7 +593,7 @@ export class HostBuilds {
     const cached = this.settled.get(buildId);
     if (cached) return cached;
     let record = await this.loadRecord(buildId);
-    if (record !== null) await this.resumeGate(record);
+    if (record !== null) await this.resumeGate(record, hooks);
     if (record === null) {
       const recovered = await this.recover(buildId);
       switch (recovered.kind) {
@@ -706,12 +725,13 @@ export class HostBuilds {
    */
   private adoptAll(hooks: WorkerHooks): Promise<void> {
     this.adopted ??= (async () => {
-      for (const record of await this.listRecords()) {
+      for (const record of await this.listRecords(hooks)) {
         if (this.watches.has(record.buildId)) continue;
         if (await this.readExit(record)) continue;
         if ((await this.liveness(record)) !== "gone") this.watch(record, hooks);
       }
     })().catch((error: unknown) => {
+      this.adopted = null;
       this.deps.log?.(`re-adopting builds failed: ${messageOf(error)}`);
     });
     return this.adopted;
@@ -824,6 +844,16 @@ export class HostBuilds {
       return { stopped: false, message: `Build ${buildId} is no longer running.` };
     }
     await this.launched(record);
+    if (await this.readExit(record)) {
+      return { stopped: false, message: `Build ${buildId} has already finished.` };
+    }
+    const postLaunch = await this.liveness(record);
+    if (postLaunch === "unknown") {
+      return { stopped: false, message: `Could not inspect build ${buildId}'s process; try again.` };
+    }
+    if (postLaunch === "gone") {
+      return { stopped: false, message: `Build ${buildId} is no longer running.` };
+    }
     try {
       // The group: the wrapper forwards TERM and waits, xcodebuild and its
       // children get it directly.
@@ -837,8 +867,10 @@ export class HostBuilds {
     }
     if (graceMs !== undefined) {
       const timer = setTimeout(() => {
-        void this.escalate(record);
+        this.escalationTimers.delete(timer);
+        if (!this.disposed) void this.escalate(record);
       }, graceMs);
+      this.escalationTimers.add(timer);
       timer.unref?.();
     }
     return { stopped: true, message: `Sent SIGTERM to build ${buildId} (pid ${record.pid}).` };
@@ -948,8 +980,8 @@ export class HostBuilds {
   ): Promise<{ removed: number; bytesFreed: number; bytesRetained: number; remaining: number }> {
     const now = this.now();
     const result = { removed: 0, bytesFreed: 0, bytesRetained: 0, remaining: 0 };
-    const surviving: Array<{ dir: string; settledAt: number; size: number }> = [];
-    const records = await this.listRecords();
+    const surviving: Array<{ buildId: string; dir: string; settledAt: number; size: number }> = [];
+    const records = await this.listRecords(null);
     for (const record of records) {
       if (this.watches.has(record.buildId)) continue;
       const exit = await this.readExit(record);
@@ -971,13 +1003,14 @@ export class HostBuilds {
         result.bytesFreed += size;
         continue;
       }
-      surviving.push({ dir, settledAt, size });
+      surviving.push({ buildId: record.buildId, dir, settledAt, size });
     }
     surviving.sort((a, b) => a.settledAt - b.settledAt);
     let held = surviving.reduce((sum, entry) => sum + entry.size, 0);
     for (const entry of surviving) {
       if (held <= retention.maxTotalBytes) break;
       await rm(entry.dir, { recursive: true, force: true });
+      this.settled.delete(entry.buildId);
       held -= entry.size;
       result.removed += 1;
       result.bytesFreed += entry.size;
@@ -1016,9 +1049,14 @@ export class HostBuilds {
    */
   async dispose(): Promise<void> {
     this.disposed = true;
+    for (const timer of this.escalationTimers) clearTimeout(timer);
+    this.escalationTimers.clear();
     const pending = [...this.watches.values()];
     for (const entry of pending) entry.stopped = true;
     await Promise.all(pending.map((entry) => entry.done));
+    const lease = this.lease;
+    this.lease = null;
+    if (lease) await lease.dispose().catch(() => undefined);
   }
 
   /** For tests: resolve when every watcher has finished. */
@@ -1051,11 +1089,11 @@ export class HostBuilds {
     }
   }
 
-  private async listRecords(): Promise<BuildRecord[]> {
+  private async listRecords(hooks: WorkerHooks | null): Promise<BuildRecord[]> {
     const names = await this.listDirs();
     const out: BuildRecord[] = [];
     for (const name of names) {
-      const record = await this.recordFor(name, null);
+      const record = await this.recordFor(name, hooks);
       if (record) out.push(record);
     }
     return out;
@@ -1071,6 +1109,7 @@ class UnconfirmedLaunch extends Error {
 class StreamReader {
   private offset = 0;
   private carry = "";
+  private readonly decoder = new StringDecoder("utf8");
   private handle: Awaited<ReturnType<typeof open>> | null = null;
 
   constructor(private readonly path: string) {}
@@ -1087,7 +1126,7 @@ class StreamReader {
       const { bytesRead } = await this.handle.read(buffer, 0, length, this.offset);
       if (bytesRead === 0) return next;
       this.offset += bytesRead;
-      const { lines, rest } = splitLines(this.carry + buffer.subarray(0, bytesRead).toString("utf8"));
+      const { lines, rest } = splitLines(this.carry + this.decoder.write(buffer.subarray(0, bytesRead)));
       this.carry = Buffer.byteLength(rest, "utf8") > MAX_STREAM_LINE_BYTES ? "" : rest;
       for (const line of lines) {
         const event = parseStreamLine(line);
@@ -1321,7 +1360,7 @@ function isRecord(raw: Partial<BuildRecord>): raw is BuildRecord {
 }
 
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
-  const temp = `${path}.${process.pid}.tmp`;
+  const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   await writeFile(temp, JSON.stringify(value));
   await rename(temp, path);
 }

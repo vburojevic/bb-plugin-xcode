@@ -102,28 +102,44 @@ export function RunDetailPanel({
   const [findings, setFindings] = useState<Finding[]>([]);
   const [tests, setTests] = useState<TestResult[]>([]);
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [tab, setTab] = useState<"issues" | "tests" | "command">("issues");
+  const [userPickedTab, setUserPickedTab] = useState(false);
 
   const load = (id: string, quiet = false): void => {
-    if (!quiet) setLoading(true);
+    if (!quiet) {
+      setLoading(true);
+      setFetchError(null);
+    }
     void rpc
       .call("runDetail", { id })
       .then((result) => {
+        setFetchError(null);
         setRun(result.run as DetailRun | null);
         setFindings(result.findings as Finding[]);
         setTests(result.tests as TestResult[]);
       })
-      .catch(() => {
-        // The pane is keyed by run id, so a failed load renders the
-        // "Not found" state below rather than another run's data — and a
-        // rejection must not escape as an unhandled one.
+      .catch((error: unknown) => {
+        if (!quiet) {
+          setFetchError(error instanceof Error ? error.message : String(error));
+        }
       })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
+    setUserPickedTab(false);
+    setTab("issues");
     load(runId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId]);
+
+  const hasFailedTests = tests.some((test) => test.status === "failed");
+  useEffect(() => {
+    if (!userPickedTab && hasFailedTests) {
+      setTab("tests");
+    }
+  }, [userPickedTab, hasFailedTests]);
 
   const active = run?.status === "running" || run?.status === "finishing";
   useEffect(() => {
@@ -142,6 +158,19 @@ export function RunDetailPanel({
           <Skeleton className="h-6 w-2/3" />
           <Skeleton className="h-10 w-full" />
           <Skeleton className="h-40 w-full" />
+        </div>
+      </Shell>
+    );
+  }
+
+  if (!run && fetchError !== null) {
+    return (
+      <Shell onClose={onClose} showBack={showBack} closable={closable} title="Could not load run">
+        <div className="flex flex-col items-start gap-3 p-4">
+          <p className="text-sm text-muted-foreground">{fetchError}</p>
+          <Button size="sm" variant="outline" onClick={() => load(runId)}>
+            Retry
+          </Button>
         </div>
       </Shell>
     );
@@ -214,7 +243,11 @@ export function RunDetailPanel({
         </header>
 
         <Tabs
-          defaultValue={failedTests.length ? "tests" : "issues"}
+          value={tab}
+          onValueChange={(next) => {
+            setUserPickedTab(true);
+            setTab(next as "issues" | "tests" | "command");
+          }}
           className="flex min-h-0 flex-1 flex-col"
         >
           <TabsList className="mx-4 mt-3 self-start">

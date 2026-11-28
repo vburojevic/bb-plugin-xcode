@@ -139,8 +139,15 @@ const XcodeActivityBannerLoaded = memo(function XcodeActivityBannerLoaded({
     >
       {shown.map((run, index) => (
         // A hairline between rows, never above the first — the card's own
-        // border already closes that edge.
-        <div key={run.id} className={cn(index > 0 && "border-t border-border/60")}>
+        // border already closes that edge. Each row carries its own status
+        // class so one failing row does not tint every passing sibling red.
+        <div
+          key={run.id}
+          className={cn(
+            statusClass(run.status),
+            index > 0 && "border-t border-border/60",
+          )}
+        >
           <XcodeActivityRow
             run={run}
             onDismiss={showingSettled ? () => dismiss(run.id) : undefined}

@@ -311,11 +311,7 @@ export function createCli(deps: CliDeps) {
 
     // Waiting never owns the build: if this request disconnects, or the wait
     // runs long, the build carries on and only the watching stops.
-    await Promise.race([
-      started.completed,
-      abortPromise(ctx.signal),
-      sleep(MAX_WAIT_MS),
-    ]);
+    await raceWait(started.completed, MAX_WAIT_MS, ctx.signal);
     const settled = await waitForVerdict(
       deps.store,
       // A build on another Mac is found by its run id: its bundle path names
@@ -691,14 +687,28 @@ async function physicalPath(path: string): Promise<string> {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function abortPromise(signal?: AbortSignal): Promise<void> {
-  if (!signal) return new Promise(() => undefined);
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    signal.addEventListener("abort", () => resolve(), { once: true });
-  });
+async function raceWait(
+  completed: Promise<unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    await Promise.race([
+      completed,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+        if (signal) {
+          onAbort = () => resolve();
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
 }

@@ -25,6 +25,8 @@ export interface DiffTileProps {
 
 export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
   const [showingBase, setShowingBase] = useState(false);
+  const [imgBroken, setImgBroken] = useState(false);
+  const [maskBroken, setMaskBroken] = useState(false);
   const frame = row.frame;
   const ratio = row.diffRatio;
 
@@ -44,10 +46,12 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
           onPointerUp={() => setShowingBase(false)}
           onPointerLeave={() => setShowingBase(false)}
         >
-          {frame === null ? (
+          {frame === null || imgBroken ? (
             <div
               className="bbxs-skeleton w-full"
-              style={{ aspectRatio: "9 / 19.5" }}
+              style={{
+                aspectRatio: frame === null ? "9 / 19.5" : `${frame.width} / ${frame.height}`,
+              }}
               aria-label="This frame is no longer on disk"
             />
           ) : (
@@ -56,6 +60,7 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
                 src={(showingBase ? row.baseUrl : null) ?? frame.thumbUrl ?? frame.url}
                 alt=""
                 loading="lazy"
+                onError={() => setImgBroken(true)}
                 className="bbxs-tile-crossfade block w-full"
                 style={{ aspectRatio: `${frame.width} / ${frame.height}` }}
               />
@@ -63,8 +68,14 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
                   --diff-mask: its default output is the whole comparison image
                   with changed pixels tinted, and overlaying that renders a
                   washed-out second copy of the frame rather than a highlight. */}
-              {row.maskUrl !== null && !showingBase ? (
-                <img src={row.maskUrl} alt="" aria-hidden className="bbxs-mask" />
+              {row.maskUrl !== null && !showingBase && !maskBroken ? (
+                <img
+                  src={row.maskUrl}
+                  alt=""
+                  aria-hidden
+                  onError={() => setMaskBroken(true)}
+                  className="bbxs-mask"
+                />
               ) : null}
             </>
           )}
@@ -108,12 +119,25 @@ function Side({
   height: number | null;
   label: string;
 }) {
+  const [broken, setBroken] = useState(false);
   return (
     <div className="min-w-0 flex-1">
-      {url === null ? (
-        <div className="bbxs-skeleton w-full" style={{ aspectRatio: "9 / 19.5" }} aria-hidden />
+      {url === null || broken ? (
+        <div
+          className="bbxs-skeleton w-full"
+          style={{
+            aspectRatio: width && height ? `${width} / ${height}` : "9 / 19.5",
+          }}
+          aria-hidden
+        />
       ) : (
-        <img src={url} alt="" loading="lazy" className="block w-full" />
+        <img
+          src={url}
+          alt=""
+          loading="lazy"
+          onError={() => setBroken(true)}
+          className="block w-full"
+        />
       )}
       <p className="mt-0.5 text-center font-mono text-[10px] tabular-nums text-muted-foreground">
         {label} {width ?? "?"}×{height ?? "?"}

@@ -985,6 +985,7 @@ export class Store {
     now: number,
     hostId: string | null = null,
   ): boolean {
+    if (!path.startsWith("/")) return false;
     const host = hostId ?? "";
     const existed = this.sql(`SELECT 1 FROM root WHERE host_id = ? AND path = ?`).get(host, path);
     this.sql(

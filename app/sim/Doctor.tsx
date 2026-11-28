@@ -32,20 +32,36 @@ const DOT: Record<ProbeState, string> = {
 export function Doctor() {
   const rpc = useRpc<typeof rpcContract>();
   const [doctor, setDoctor] = useState<Doctor | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const load = useCallback(
     (refresh: boolean) => {
       setIsRefreshing(refresh);
+      setError(null);
       void rpc
         .call("doctor", refresh ? { refresh: true } : {})
         .then((next) => setDoctor(next as Doctor))
+        .catch((err: unknown) => {
+          setError(err instanceof Error ? err.message : String(err));
+        })
         .finally(() => setIsRefreshing(false));
     },
     [rpc],
   );
 
   useEffect(() => load(false), [load]);
+
+  if (doctor === null && error !== null) {
+    return (
+      <div className="space-y-3 p-4">
+        <p className="text-sm text-muted-foreground">Could not check prerequisites: {error}</p>
+        <Button size="sm" variant="outline" disabled={isRefreshing} onClick={() => load(true)}>
+          {isRefreshing ? "Checking…" : "Try again"}
+        </Button>
+      </div>
+    );
+  }
 
   if (doctor === null) {
     return <div className="bbxs-skeleton m-4 h-40" aria-hidden />;

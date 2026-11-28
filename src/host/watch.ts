@@ -18,6 +18,7 @@
  *  - checkouts to scan only as directories, walked without following links.
  */
 
+import { randomBytes } from "node:crypto";
 import { readdir, readFile, realpath, stat, writeFile, mkdir, rename } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 
@@ -68,7 +69,7 @@ export interface HostWatchDeps {
 
 export class HostWatch {
   private readonly observer: ProcessObserver;
-  private observed: Set<string> | null = null;
+  private observedPromise: Promise<Set<string>> | null = null;
   private tool: Promise<string | null> | null = null;
 
   constructor(private readonly deps: HostWatchDeps) {
@@ -267,18 +268,19 @@ export class HostWatch {
 
   // ------------------------------------------------- bundles builds named
 
-  private async observedBundles(): Promise<Set<string>> {
-    if (this.observed) return this.observed;
-    const path = join(this.deps.dataDir, OBSERVED_FILE);
-    let paths: string[] = [];
-    try {
-      const raw = JSON.parse(await readFile(path, "utf8")) as unknown;
-      if (Array.isArray(raw)) paths = raw.filter((entry): entry is string => typeof entry === "string");
-    } catch {
-      // None yet, or unreadable: start over.
-    }
-    this.observed = new Set(paths.slice(-MAX_OBSERVED_BUNDLES));
-    return this.observed;
+  private observedBundles(): Promise<Set<string>> {
+    this.observedPromise ??= (async () => {
+      const path = join(this.deps.dataDir, OBSERVED_FILE);
+      let paths: string[] = [];
+      try {
+        const raw = JSON.parse(await readFile(path, "utf8")) as unknown;
+        if (Array.isArray(raw)) paths = raw.filter((entry): entry is string => typeof entry === "string");
+      } catch {
+        // None yet, or unreadable: start over.
+      }
+      return new Set(paths.slice(-MAX_OBSERVED_BUNDLES));
+    })();
+    return this.observedPromise;
   }
 
   /**
@@ -294,7 +296,7 @@ export class HostWatch {
       observed.delete(observed.values().next().value!);
     }
     const path = join(this.deps.dataDir, OBSERVED_FILE);
-    const temp = `${path}.${process.pid}.tmp`;
+    const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       await mkdir(this.deps.dataDir, { recursive: true });
       await writeFile(temp, JSON.stringify([...observed]));

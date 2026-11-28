@@ -17,7 +17,7 @@ import type { OnboardPlan } from "./useStills";
 
 export interface OnboardingProps {
   plan: OnboardPlan | null;
-  onApply: () => void;
+  onApply: () => Promise<string[] | null> | void;
   onChoose: (relPath: string) => void;
   busy: boolean;
 }
@@ -160,7 +160,9 @@ export function Onboarding({ plan, onApply, onChoose, busy }: OnboardingProps) {
         <Button
           disabled={busy || plan.conflict !== null || plan.files.length === 0}
           onClick={() => {
-            void Promise.resolve(onApply()).then(() => setApplied([]));
+            void Promise.resolve(onApply()).then((written) => {
+              if (Array.isArray(written)) setApplied(written);
+            });
           }}
         >
           Write the files it can

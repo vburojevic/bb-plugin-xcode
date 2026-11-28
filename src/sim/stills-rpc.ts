@@ -7,11 +7,12 @@
  * the progress state that explains the wait.
  */
 import { join } from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import type { Ctx } from "./context.js";
 import { deviceKey, previewIdentity, type Look, type VerdictStatus } from "./model.js";
 import {
+  addLookBytes,
   changeFrequency,
   getBaseline,
   getIdentityBaselines,
@@ -20,6 +21,7 @@ import {
   latestLook,
   listFrames,
   listVerdicts,
+  mergeLookMeta,
   previousOkLook,
   setBaseline,
   clearBaseline,
@@ -29,6 +31,7 @@ import {
   identityHistory,
   latestThreadLink,
   dismissThreadLink,
+  updateLook,
 } from "./frames.js";
 import { bannerRows, changedIdentitiesOf } from "./banner.js";
 import { demoBanner } from "./demos.js";
@@ -282,8 +285,16 @@ export async function summarizeLook(ctx: Ctx, look: Look) {
   const baseline = getBaseline(ctx.db, look.scopeKey, look.deviceKey);
   const baseLookId = verdicts.find((verdict) => verdict.baseLookId !== null)?.baseLookId ?? null;
   const baseLook = baseLookId === null ? null : getLook(ctx.db, baseLookId);
-  const baseFrames = baseLook === null ? [] : listFrames(ctx.db, baseLook.id);
-  const baseByIdentity = new Map(baseFrames.map((frame) => [frame.identity, frame]));
+  const baseFramesByLook = new Map<string, Map<string, ReturnType<typeof listFrames>[number]>>();
+  const baseFrameFor = (targetLookId: string | null, identity: string) => {
+    if (targetLookId === null) return null;
+    let map = baseFramesByLook.get(targetLookId);
+    if (map === undefined) {
+      map = new Map(listFrames(ctx.db, targetLookId).map((frame) => [frame.identity, frame]));
+      baseFramesByLook.set(targetLookId, map);
+    }
+    return map.get(identity) ?? null;
+  };
 
   const rows: VerdictRow[] = [];
   const identities = new Set([...byIdentity.keys(), ...verdictByIdentity.keys()]);
@@ -318,8 +329,8 @@ export async function summarizeLook(ctx: Ctx, look: Look) {
 
   const withImages = summary.rows.map((row) => {
     const frame = byIdentity.get(row.identity) ?? null;
-    const base = baseByIdentity.get(row.identity) ?? null;
     const verdict = verdictByIdentity.get(row.identity);
+    const base = baseFrameFor(verdict?.baseLookId ?? baseLookId, row.identity);
     return {
       ...row,
       frame: frame === null ? null : toFrameDto(ctx.pluginId, frame),
@@ -539,7 +550,19 @@ export async function runAndCompare(ctx: Ctx, request: RunRequest, signal: Abort
   });
   ctx.publish("look");
 
-  const workDir = await mkdtemp(join(tmpdir(), "xcsim-run-"));
+  let workDir: string;
+  try {
+    workDir = await mkdtemp(join(tmpdir(), "xcsim-run-"));
+  } catch (error) {
+    updateLook(ctx.db, lookId, {
+      status: "failed",
+      endedAt: now(),
+      error: error instanceof Error ? error.message : String(error),
+    });
+    ctx.publish("look");
+    throw error;
+  }
+
   const result = await (async () => {
     try {
       return await runStills({
@@ -575,7 +598,15 @@ export async function runAndCompare(ctx: Ctx, request: RunRequest, signal: Abort
   })();
 
   if (result.frameCount > 0) {
-    await compareAgainstBaseline(ctx, lookId, result.missing, request);
+    try {
+      await compareAgainstBaseline(ctx, lookId, result.missing, request);
+    } catch (error) {
+      ctx.log(
+        "warn",
+        `stills ${lookId}: comparison failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      mergeLookMeta(ctx.db, lookId, { diffed: false, threshold: request.globalThreshold });
+    }
   }
   ctx.publish("look");
   return lookId;
@@ -617,6 +648,8 @@ export async function compareAgainstBaseline(
 
   const verdicts = [];
   const identities = new Set([...headFrames.map((frame) => frame.identity), ...missing]);
+  let undiffed = false;
+  let maskBytes = 0;
 
   for (const identity of identities) {
     const head = headFrames.find((frame) => frame.identity === identity) ?? null;
@@ -657,7 +690,9 @@ export async function compareAgainstBaseline(
     }
 
     if (request.odiffPath === null || head === null || base === null || baseFor === null) {
-      // Rendered but not compared. The verdict sentence says so.
+      // Rendered but not compared. Persist `diffed: false` so the verdict
+      // sentence says so rather than claiming everything looks the same.
+      if (request.odiffPath === null) undiffed = true;
       verdicts.push({
         lookId,
         baseLookId: baseFor,
@@ -698,6 +733,14 @@ export async function compareAgainstBaseline(
       height: head.height,
     });
     const status = applyThreshold(output, head.diffThreshold, request.globalThreshold);
+    const keepMask = status === "changed" && output.maskWritten;
+    if (keepMask) {
+      maskBytes += await stat(maskPath)
+        .then((info) => info.size)
+        .catch(() => 0);
+    } else if (output.maskWritten) {
+      await rm(maskPath, { force: true }).catch(() => undefined);
+    }
     verdicts.push({
       lookId,
       baseLookId: baseFor,
@@ -705,7 +748,7 @@ export async function compareAgainstBaseline(
       status,
       diffRatio: output.diffRatio,
       diffPixels: output.diffPixels,
-      maskRelPath: status === "changed" && output.maskWritten ? maskRelPath : null,
+      maskRelPath: keepMask ? maskRelPath : null,
       error: output.error,
     });
   }
@@ -730,6 +773,8 @@ export async function compareAgainstBaseline(
   }
 
   insertVerdicts(ctx.db, verdicts);
+  mergeLookMeta(ctx.db, lookId, { diffed: !undiffed, threshold: request.globalThreshold });
+  if (maskBytes > 0) addLookBytes(ctx.db, lookId, maskBytes);
 }
 
 export { deviceKey };

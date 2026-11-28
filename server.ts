@@ -339,7 +339,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     log: (message) => log.debug(message),
   });
   const collector = new Collector(
-    { store, engine, listProjects, log, dataDir },
+    {
+      store,
+      engine,
+      listProjects,
+      log,
+      dataDir,
+      notBefore: () => Date.now() - current.retentionDays * 86_400_000,
+    },
     current,
   );
   collectorRef = collector;
@@ -868,6 +875,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     if (disposed) return;
     const now = Date.now();
     lastPruneAt = now;
+    const activeBundles = new Set(
+      store
+        .listUnresolved()
+        .map((run) => run.bundlePath)
+        .filter((bundle): bundle is string => bundle !== null),
+    );
     const bundles = await pruneShimBundles(
       dataDir,
       {
@@ -875,6 +888,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         maxTotalBytes: current.bundleBudgetBytes,
       },
       now,
+      activeBundles,
     );
     if (disposed) return;
     const cutoff = now - current.retentionDays * 86_400_000;

@@ -26,6 +26,7 @@ interface Entry {
 export function FilmStrip({ identity, onBack }: { identity: string; onBack: () => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const [entries, setEntries] = useState<Entry[] | null>(null);
+  const [brokenIds, setBrokenIds] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
     let alive = true;
@@ -68,13 +69,24 @@ export function FilmStrip({ identity, onBack }: { identity: string; onBack: () =
         <ul className="bbxs-scroll flex min-h-0 flex-1 gap-3 p-4">
           {entries.map((entry) => (
             <li key={entry.frame.id} className="w-40 shrink-0 space-y-1">
-              <img
-                src={entry.frame.thumbUrl ?? entry.frame.url}
-                alt=""
-                loading="lazy"
-                className="w-full rounded-md border"
-                style={{ aspectRatio: `${entry.frame.width} / ${entry.frame.height}` }}
-              />
+              {brokenIds.has(entry.frame.id) ? (
+                <div
+                  className="bbxs-skeleton w-full rounded-md border"
+                  style={{ aspectRatio: `${entry.frame.width} / ${entry.frame.height}` }}
+                  aria-label="This frame is no longer on disk"
+                />
+              ) : (
+                <img
+                  src={entry.frame.thumbUrl ?? entry.frame.url}
+                  alt=""
+                  loading="lazy"
+                  onError={() =>
+                    setBrokenIds((prev) => new Set([...prev, entry.frame.id]))
+                  }
+                  className="w-full rounded-md border"
+                  style={{ aspectRatio: `${entry.frame.width} / ${entry.frame.height}` }}
+                />
+              )}
               <div className="flex items-center gap-1">
                 {entry.status === "changed" || entry.status === "layout-changed" ? (
                   <Badge variant="secondary" className="h-4 px-1 text-[10px]">

@@ -7,7 +7,7 @@
  * ledger around it.
  */
 
-import type { Engine } from "./engine";
+import { looksLikeBuildLauncher, type Engine } from "./engine";
 import {
   backgroundCommandOutcomes,
   unresolvedCommandStarts,
@@ -77,9 +77,10 @@ export interface ThreadSyncDeps {
  */
 export class ThreadSync {
   private readonly inFlight = new Set<string>();
+  private readonly dirty = new Set<string>();
   private readonly cursors = new Map<string, string>();
   private processedTasks = new Set<string>();
-  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(private readonly deps: ThreadSyncDeps) {}
 
@@ -87,17 +88,21 @@ export class ThreadSync {
     return this.deps.now?.() ?? Date.now();
   }
 
-  private async load(): Promise<void> {
-    if (this.loaded) return;
-    this.loaded = true;
-    this.processedTasks = new Set(
-      (await this.deps.kvGet<string[]>("processed-thread-tasks")) ?? [],
-    );
-    for (const [threadId, seq] of Object.entries(
-      (await this.deps.kvGet<Record<string, string>>("thread-cursors")) ?? {},
-    )) {
-      this.cursors.set(threadId, seq);
-    }
+  private load(): Promise<void> {
+    this.loadPromise ??= (async () => {
+      this.processedTasks = new Set(
+        (await this.deps.kvGet<string[]>("processed-thread-tasks")) ?? [],
+      );
+      for (const [threadId, seq] of Object.entries(
+        (await this.deps.kvGet<Record<string, string>>("thread-cursors")) ?? {},
+      )) {
+        this.cursors.set(threadId, seq);
+      }
+    })().catch((error: unknown) => {
+      this.loadPromise = null;
+      throw error;
+    });
+    return this.loadPromise;
   }
 
   private async persistTasks(): Promise<void> {
@@ -124,61 +129,69 @@ export class ThreadSync {
    * pass always resumes from the persisted cursor.
    */
   async reconcile(threadId: string): Promise<void> {
-    if (this.deps.isDisposed() || this.inFlight.has(threadId)) return;
+    if (this.deps.isDisposed()) return;
+    if (this.inFlight.has(threadId)) {
+      this.dirty.add(threadId);
+      return;
+    }
     this.inFlight.add(threadId);
     try {
-      await this.load();
-      if (this.deps.isDisposed()) return;
-
-      const rows: ThreadEventLike[] = [];
-      let afterSeq = this.cursors.get(threadId);
-      let lastSeq: number | null = null;
-      for (let page = 0; page < MAX_PAGES; page++) {
-        const batch = (await this.deps.listEvents({
-          threadId,
-          ...(afterSeq ? { afterSeq } : {}),
-          limit: String(PAGE_SIZE),
-        })) as ThreadEventLike[];
-        // A reload can land between pages; the next SDK call and the engine/kv
-        // writes below would then touch a stale handle.
+      do {
+        this.dirty.delete(threadId);
+        await this.load();
         if (this.deps.isDisposed()) return;
-        rows.push(...batch);
-        if (batch.length > 0) {
-          lastSeq = batch[batch.length - 1]!.seq;
-          afterSeq = String(lastSeq);
-        }
-        if (batch.length < PAGE_SIZE) break;
-      }
 
-      let changed = false;
-      let processed = false;
-      for (const outcome of backgroundCommandOutcomes(rows)) {
-        if (this.processedTasks.has(outcome.taskId)) continue;
-        if (
-          this.deps.engine.foldThreadCommandExit(
-            { ...outcome, threadId },
-            this.now(),
-          )
-        ) {
-          this.processedTasks.add(outcome.taskId);
-          changed = true;
-          processed = true;
-          this.deps.log(`thread task verdict consumed: ${outcome.taskId}`);
+        const rows: ThreadEventLike[] = [];
+        let afterSeq = this.cursors.get(threadId);
+        let lastSeq: number | null = null;
+        for (let page = 0; page < MAX_PAGES; page++) {
+          const batch = (await this.deps.listEvents({
+            threadId,
+            ...(afterSeq ? { afterSeq } : {}),
+            limit: String(PAGE_SIZE),
+          })) as ThreadEventLike[];
+          // A reload can land between pages; the next SDK call and the engine/kv
+          // writes below would then touch a stale handle.
+          if (this.deps.isDisposed()) return;
+          rows.push(...batch);
+          if (batch.length > 0) {
+            lastSeq = batch[batch.length - 1]!.seq;
+            afterSeq = String(lastSeq);
+          }
+          if (batch.length < PAGE_SIZE) break;
         }
-      }
 
-      if (this.deps.isDisposed()) return;
-      if (lastSeq !== null) {
-        this.cursors.set(threadId, String(this.nextCursor(rows, lastSeq)));
-        await this.persistCursors();
-      }
-      if (processed) await this.persistTasks();
-      if (changed) this.deps.onChanged();
+        let changed = false;
+        let processed = false;
+        for (const outcome of backgroundCommandOutcomes(rows)) {
+          if (this.processedTasks.has(outcome.taskId)) continue;
+          if (
+            this.deps.engine.foldThreadCommandExit(
+              { ...outcome, threadId },
+              this.now(),
+            )
+          ) {
+            this.processedTasks.add(outcome.taskId);
+            changed = true;
+            processed = true;
+            this.deps.log(`thread task verdict consumed: ${outcome.taskId}`);
+          }
+        }
+
+        if (this.deps.isDisposed()) return;
+        if (lastSeq !== null) {
+          this.cursors.set(threadId, String(this.nextCursor(rows, lastSeq)));
+          await this.persistCursors();
+        }
+        if (processed) await this.persistTasks();
+        if (changed) this.deps.onChanged();
+      } while (this.dirty.has(threadId) && !this.deps.isDisposed());
     } catch (error: unknown) {
       this.deps.log(
         `thread task reconciliation failed (${threadId}): ${String(error)}`,
       );
     } finally {
+      this.dirty.delete(threadId);
       this.inFlight.delete(threadId);
     }
   }
@@ -190,7 +203,7 @@ export class ThreadSync {
   private nextCursor(rows: readonly ThreadEventLike[], lastSeq: number): number {
     const horizon = this.now() - REPLAY_WINDOW_MS;
     const oldest = unresolvedCommandStarts(rows).find(
-      (start) => start.startedAt >= horizon,
+      (start) => start.startedAt >= horizon && looksLikeBuildLauncher(start.command),
     );
     if (!oldest) return lastSeq;
     // `afterSeq` is exclusive, so stepping one back re-reads the launcher

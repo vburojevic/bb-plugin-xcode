@@ -22,7 +22,7 @@ export const DEFAULT_DERIVED_DATA = join(
  *
  * Matched by prefix, so `.build-sim`, `.build-mac` and `.build` all qualify.
  */
-const LOCAL_ROOT_HINTS = [".build", "build", "DerivedData", "dd"];
+const LOCAL_ROOT_HINTS = [".build", "build", "DerivedData", "dd", ".dd"];
 
 /** Directories never worth descending into when scanning a worktree. */
 const SKIP_DIRECTORIES = new Set([

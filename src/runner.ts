@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { curatedChildEnv } from "./child-env";
 
 import {
@@ -158,7 +159,7 @@ export async function runWrapped(options: RunnerOptions): Promise<RunnerResult> 
 
   // Tail the stream file alongside the process. Reading by offset avoids
   // re-parsing the whole file on every poll.
-  let stopTailing = false;
+  let stopTailing = options.detachSignal?.aborted === true;
   const onDetach = (): void => {
     stopTailing = true;
   };
@@ -166,12 +167,13 @@ export async function runWrapped(options: RunnerOptions): Promise<RunnerResult> 
   const tail = (async () => {
     let offset = 0;
     let carry = "";
+    const decoder = new StringDecoder("utf8");
     const handle = await open(injected.streamPath, "r").catch(() => null);
     if (!handle) return;
     try {
       while (!stopTailing) {
         const stats = await handle.stat();
-        if (stats.size > offset && offset < MAX_RESULT_STREAM_BYTES) {
+        while (!stopTailing && stats.size > offset && offset < MAX_RESULT_STREAM_BYTES) {
           const length = Math.min(
             stats.size - offset,
             RESULT_STREAM_READ_BYTES,
@@ -179,9 +181,10 @@ export async function runWrapped(options: RunnerOptions): Promise<RunnerResult> 
           );
           const buffer = Buffer.allocUnsafe(length);
           const { bytesRead } = await handle.read(buffer, 0, length, offset);
+          if (bytesRead === 0) break;
           offset += bytesRead;
           const { lines, rest } = splitLines(
-            carry + buffer.subarray(0, bytesRead).toString("utf8"),
+            carry + decoder.write(buffer.subarray(0, bytesRead)),
           );
           carry = rest;
           if (Buffer.byteLength(carry, "utf8") > MAX_RESULT_STREAM_LINE_BYTES) carry = "";
@@ -193,6 +196,14 @@ export async function runWrapped(options: RunnerOptions): Promise<RunnerResult> 
           }
         }
         await delay(options.pollMs ?? 250);
+      }
+      const trailing = carry + decoder.end();
+      if (trailing.trim()) {
+        const event = parseStreamLine(trailing);
+        if (event) {
+          progress = applyStreamEvent(progress, event);
+          options.onEvent?.(event, progress);
+        }
       }
     } finally {
       await handle.close().catch(() => undefined);

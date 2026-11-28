@@ -79,15 +79,39 @@ export function RunLog({
   selectedId: string | null;
   onSelect: (id: string) => void;
 }) {
-  const active = runs.filter(isActive);
-  const done = runs.filter((run) => !isActive(run));
-  const now = useNow(active.length > 0);
+  // Runs observed live during this session stay pinned in the "Now" band as
+  // they settle so the row resolves in place instead of jumping down the list.
+  const [pinnedIds, setPinnedIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  useEffect(() => {
+    setPinnedIds((prev) => {
+      const present = new Set(runs.map((run) => run.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (present.has(id)) next.add(id);
+        else changed = true;
+      }
+      for (const run of runs) {
+        if (isActive(run) && !next.has(run.id)) {
+          next.add(run.id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [runs]);
+
+  const liveNow = runs.some(isActive);
+  const nowRuns = runs.filter((run) => isActive(run) || pinnedIds.has(run.id));
+  const done = runs.filter((run) => !isActive(run) && !pinnedIds.has(run.id));
+  const now = useNow(liveNow);
 
   return (
     <div className="flex flex-col">
-      {active.length > 0 ? (
-        <section aria-label="Building now" className="flex flex-col pb-1">
-          {active.map((run) => (
+      {nowRuns.length > 0 ? (
+        <section aria-label="Building now" className="flex flex-col gap-1.5 pb-1">
+          {nowRuns.map((run) => (
             <NowRow
               key={run.id}
               run={run}
@@ -151,8 +175,11 @@ function NowRow({
   selected: boolean;
   onSelect: (id: string) => void;
 }) {
+  const active = isActive(run);
   const finishing = run.status === "finishing";
-  const elapsed = Math.max(0, (finishing ? (run.endedAt ?? now) : now) - run.startedAt);
+  const elapsed = active
+    ? Math.max(0, (finishing ? (run.endedAt ?? now) : now) - run.startedAt)
+    : run.durationMs;
   const detail = [
     run.projectName,
     run.branch,
@@ -160,9 +187,11 @@ function NowRow({
     // Worker count when there is work to count, otherwise what the build is
     // doing. A resolve has no workers at all, and this is the row that is
     // meant to answer "what is Xcode doing right now".
-    run.workerCount
-      ? `${run.workerCount} compilers`
-      : phaseTail(run.phase ?? null),
+    active
+      ? run.workerCount
+        ? `${run.workerCount} ${run.workerCount === 1 ? "compiler" : "compilers"}`
+        : phaseTail(run.phase ?? null)
+      : statusLabel(run.status),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -181,22 +210,28 @@ function NowRow({
     >
       <div className="flex items-center gap-2.5">
         <StatusGlyph status={run.status} />
+        <span className="sr-only">{statusLabel(run.status)}</span>
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
           {runTitle(run)}
           <span className="ml-2 font-normal text-muted-foreground">
             {kindLabel(run.kind)}
           </span>
         </span>
+        {!active ? <Counts run={run} /> : null}
         <span
           className={cn(
             "shrink-0 text-sm tabular-nums",
-            finishing ? "text-muted-foreground" : "text-primary",
+            active
+              ? finishing
+                ? "text-muted-foreground"
+                : "text-primary"
+              : "text-foreground/90",
           )}
         >
           {finishing ? "finishing…" : formatDuration(elapsed)}
         </span>
       </div>
-      <SweepBar label={`${kindLabel(run.kind)} in progress`} />
+      {active ? <SweepBar label={`${kindLabel(run.kind)} in progress`} /> : null}
       {detail ? (
         <span className="truncate text-xs text-muted-foreground">{detail}</span>
       ) : null}

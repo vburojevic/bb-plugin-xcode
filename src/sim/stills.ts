@@ -25,7 +25,7 @@
  * deleted preview would read as unchanged forever.
  */
 import { constants, type Dirent } from "node:fs";
-import { lstat, mkdir, open, readdir } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { readTextFileBounded } from "../bounded-file.js";
 import { deviceKey, describePreviewName, newFrameId, newLookId, previewIdentity, sidecarFor } from "./model.js";
@@ -366,15 +366,21 @@ async function runStillsInner(input: StillsRunInput): Promise<StillsRunResult> {
   };
 }
 
-function dirOf(target: BuildTarget): string {
-  // A workspace or project path names a file; everything else names a directory
-  // that already is the build root.
-  if (target.shape === "xcworkspace" || target.shape === "xcodeproj") {
-    const parts = target.projectRelPath.split("/");
+const MANIFEST_FILENAMES = new Set(["Package.swift", "project.yml", "project.yaml", "Project.swift"]);
+
+export function dirOf(target: BuildTarget): string {
+  // A workspace, project, or manifest file names a file inside the build root;
+  // a bare directory path (such as a package directory) already is the root.
+  const parts = target.projectRelPath.split("/");
+  const last = parts.at(-1) ?? "";
+  if (
+    target.shape === "xcworkspace" ||
+    target.shape === "xcodeproj" ||
+    MANIFEST_FILENAMES.has(last)
+  ) {
     return parts.slice(0, -1).join("/");
   }
-  const parts = target.projectRelPath.split("/");
-  return parts.slice(0, -1).join("/");
+  return target.projectRelPath;
 }
 
 export interface ImportInput {
@@ -500,11 +506,17 @@ export async function importExport(input: ImportInput): Promise<ImportResult> {
     );
 
     const thumbRelPath = `${name.slice(0, -".png".length)}.thumb.jpg`;
+    const thumbAbsPath = join(input.store.root, input.scopeKey, input.lookId, thumbRelPath);
     const madeThumb = await downscale(
       join(input.store.root, input.scopeKey, input.lookId, name),
-      join(input.store.root, input.scopeKey, input.lookId, thumbRelPath),
+      thumbAbsPath,
       THUMB_LONG_EDGE,
     );
+    const thumbBytes = madeThumb
+      ? await stat(thumbAbsPath)
+          .then((info) => info.size)
+          .catch(() => 0)
+      : 0;
 
     insertFrame(input.db, {
       id: newFrameId(input.now()),
@@ -527,7 +539,7 @@ export async function importExport(input: ImportInput): Promise<ImportResult> {
 
     names.add(name);
     count += 1;
-    bytes += written;
+    bytes += written + thumbBytes;
   }
 
   return { count, bytes, names };
