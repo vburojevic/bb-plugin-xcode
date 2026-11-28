@@ -533,7 +533,12 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
       const lease = ctx.leases.acquire(null, udid);
       if (!lease.ok) throw new Error(lease.reason);
       try {
-        const result = await captureNow(ctx, label ?? null, settleMs, { threadId, projectId });
+        const result = await captureNow(ctx, label ?? null, settleMs, {
+          threadId,
+          projectId,
+          ...(udid === null ? {} : { udid }),
+          localOnly: true,
+        });
         const frame = getFrame(ctx.db, result.frameId);
         if (frame === null) throw new Error("The capture was written but could not be read back.");
         ctx.publish("look");
@@ -865,9 +870,12 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
 export interface CaptureNowOptions {
   threadId?: string | null;
   projectId?: string | null;
+  cwd?: string | null;
   udid?: string | null;
   /** Target an enrolled remote Mac by name or host id over `bb.host`. */
   host?: string | null;
+  /** Constrain capture to the local Mac (used by liveCapture and simulator_drive). */
+  localOnly?: boolean;
   signal?: AbortSignal;
 }
 
@@ -989,7 +997,11 @@ export async function captureNow(
       throw new Error(`No enrolled remote Mac matched "${explicitHost}".`);
     }
     const scope = await ctx.scopeForInvocation(
-      cleanScopeHints({ threadId: options?.threadId, projectId: options?.projectId }),
+      cleanScopeHints({
+        threadId: options?.threadId,
+        projectId: options?.projectId,
+        cwd: options?.cwd,
+      }),
     );
     if (scope === null) {
       throw new Error("Xcode Simulators could not work out which project this is.");
@@ -1001,12 +1013,16 @@ export async function captureNow(
   const getScope = async () => {
     if (cachedScope === undefined) {
       cachedScope = await ctx.scopeForInvocation(
-        cleanScopeHints({ threadId: options?.threadId, projectId: options?.projectId }),
+        cleanScopeHints({
+          threadId: options?.threadId,
+          projectId: options?.projectId,
+          cwd: options?.cwd,
+        }),
       );
     }
     return cachedScope;
   };
-  if (ctx.remote !== undefined) {
+  if (ctx.remote !== undefined && options?.localOnly !== true) {
     const scope = await getScope();
     if (scope !== null && scope.checkoutElsewhere !== null && scope.hostId != null) {
       const target = (await ctx.remote.listRemoteHosts()).find((h) => h.id === scope.hostId);

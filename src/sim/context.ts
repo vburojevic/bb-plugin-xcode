@@ -195,10 +195,12 @@ export function framesRootOf(db: Db): string {
 export function cleanScopeHints(hints?: {
   threadId?: string | null;
   projectId?: string | null;
-} | null): { threadId?: string; projectId?: string } {
+  cwd?: string | null;
+} | null): { threadId?: string; projectId?: string; cwd?: string } {
   if (!hints) return {};
   return {
     ...(typeof hints.threadId === "string" && hints.threadId !== "" ? { threadId: hints.threadId } : {}),
     ...(typeof hints.projectId === "string" && hints.projectId !== "" ? { projectId: hints.projectId } : {}),
+    ...(typeof hints.cwd === "string" && hints.cwd !== "" ? { cwd: hints.cwd } : {}),
   };
 }

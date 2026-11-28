@@ -139,7 +139,8 @@ export class RecordingManager {
       };
       session.timer = setTimeout(() => {
         if (this.active !== session || this.disposed) return;
-        const liveAddress = this.deps.getAddress?.() ?? address;
+        const liveAddress =
+          this.deps.getAddress !== undefined ? this.deps.getAddress() : address;
         if (liveAddress === null) {
           this.onDeviceStopped(session.udid);
           return;

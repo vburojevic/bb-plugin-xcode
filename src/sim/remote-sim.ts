@@ -152,27 +152,69 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
     );
   };
 
+  const raceWithSignal = (
+    host: RemoteHostSummary,
+    work: Promise<RemoteMachineDevices>,
+    signal?: AbortSignal,
+  ): Promise<RemoteMachineDevices> => {
+    if (signal === undefined) return work;
+    if (signal.aborted) {
+      return Promise.resolve({
+        hostId: host.id,
+        name: host.name,
+        online: false,
+        devices: [],
+        bootedUdids: [],
+        error: signal.reason instanceof Error ? signal.reason.message : "Aborted",
+      });
+    }
+    return new Promise<RemoteMachineDevices>((resolve) => {
+      const onAbort = (): void => {
+        resolve({
+          hostId: host.id,
+          name: host.name,
+          online: false,
+          devices: [],
+          bootedUdids: [],
+          error: signal.reason instanceof Error ? signal.reason.message : "Aborted",
+        });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      work.then((result) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      });
+    });
+  };
+
   const probeOneHost = async (
     host: RemoteHostSummary,
     signal?: AbortSignal,
     bypassCache = false,
   ): Promise<RemoteMachineDevices> => {
+    if (signal?.aborted) {
+      return {
+        hostId: host.id,
+        name: host.name,
+        online: false,
+        devices: [],
+        bootedUdids: [],
+        error: signal.reason instanceof Error ? signal.reason.message : "Aborted",
+      };
+    }
     if (!bypassCache) {
       const cached = deviceCache.get(host.id);
       if (cached !== undefined && cached.expiresAt > now()) {
         return { ...cached.value, name: host.name };
       }
       const pending = inFlightProbes.get(host.id);
-      if (pending !== undefined) return pending;
+      if (pending !== undefined) return raceWithSignal(host, pending, signal);
     }
 
+    // Drive the shared probe strictly with our own timeout controller so one
+    // caller aborting never cancels an in-flight probe for another caller.
     const work = (async (): Promise<RemoteMachineDevices> => {
       const controller = new AbortController();
-      const onCallerAbort = (): void => controller.abort(signal?.reason);
-      if (signal !== undefined) {
-        if (signal.aborted) controller.abort(signal.reason);
-        else signal.addEventListener("abort", onCallerAbort, { once: true });
-      }
       const timer = setTimeout(() => {
         controller.abort(new Error("Remote host did not answer in time."));
       }, REMOTE_DEVICES_TIMEOUT_MS);
@@ -206,14 +248,10 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
           bootedUdids: [],
           error: error instanceof Error ? error.message : String(error),
         };
-        // Only cache offline backoff when the failure was not caller cancellation.
-        if (!signal?.aborted) {
-          deviceCache.set(host.id, { value: result, expiresAt: now() + offlineBackoffMs });
-        }
+        deviceCache.set(host.id, { value: result, expiresAt: now() + offlineBackoffMs });
         return result;
       } finally {
         clearTimeout(timer);
-        signal?.removeEventListener("abort", onCallerAbort);
       }
     })();
 
@@ -223,7 +261,7 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
         if (inFlightProbes.get(host.id) === work) inFlightProbes.delete(host.id);
       });
     }
-    return work;
+    return raceWithSignal(host, work, signal);
   };
 
   const listDevices = async (

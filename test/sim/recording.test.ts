@@ -366,6 +366,15 @@ describe("RecordingManager", () => {
     await manager.start(address, device);
     manager.onDeviceStopped(UDID);
     expect(manager.status().recording).toBe(false);
+
+    // Auto-stop timer honors getAddress() === null without dialing a stale address.
+    stopSpy.mockClear();
+    currentAddress = address;
+    await manager.start(address, device);
+    currentAddress = null;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(stopSpy).not.toHaveBeenCalled();
+    expect(manager.status().recording).toBe(false);
     manager.dispose();
   });
 });

@@ -736,6 +736,7 @@ async function shot(
     result = await captureNow(ctx, label, undefined, {
       threadId: cliCtx.threadId,
       projectId: cliCtx.projectId,
+      cwd: cliCtx.cwd,
       ...(opts.udid ? { udid: opts.udid } : {}),
       ...(opts.host ? { host: opts.host } : {}),
     });
@@ -1199,7 +1200,7 @@ async function purge(
   const handlers = makeRpcHandlers(ctx);
   const preview = await handlers.purgePreview();
   if (opts.json) return json(preview);
-  if (preview.looks === 0) {
+  if (preview.looks === 0 && preview.bytes === 0) {
     return { exitCode: 0, stdout: "Nothing stored. There is nothing to purge.\n" };
   }
   if (opts.dryRun) {

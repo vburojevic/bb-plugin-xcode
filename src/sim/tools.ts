@@ -166,9 +166,28 @@ export function makeCaptureTool(
 
       const liveDevice = ctx.live.state().device;
       const wantedUdid = args.udid?.trim() ?? "";
+      // Check whether this thread's checkout lives on an enrolled remote Mac.
+      // Remote captures acquire their own `remote:<hostId>:<udid>` lease inside
+      // `captureNow` and must not contend with an unrelated local simulator lease.
+      let willRouteRemote = false;
+      if (ctx.remote !== undefined && typeof ctx.scopeForInvocation === "function") {
+        try {
+          const scope = await ctx.scopeForInvocation({
+            threadId,
+            ...(context.projectId !== undefined ? { projectId: context.projectId } : {}),
+          });
+          if (scope !== null && scope.checkoutElsewhere !== null && scope.hostId != null) {
+            const remotes = await ctx.remote.listRemoteHosts();
+            willRouteRemote = remotes.some((entry) => entry.id === scope.hostId);
+          }
+        } catch {
+          // Fall through and let captureNow surface scope/host errors cleanly.
+        }
+      }
+
       let leaseUdid: string | null = liveDevice?.udid ?? null;
-      let targetingOtherDevice = false;
-      if (wantedUdid !== "") {
+      let targetingOtherDevice = willRouteRemote;
+      if (!willRouteRemote && wantedUdid !== "") {
         if (liveDevice !== null && liveDevice.udid.toLowerCase() === wantedUdid.toLowerCase()) {
           leaseUdid = liveDevice.udid;
         } else {
@@ -192,7 +211,9 @@ export function makeCaptureTool(
         }
       }
 
-      const lease = ctx.leases.acquire(threadId, leaseUdid);
+      const lease = willRouteRemote
+        ? ({ ok: true as const, release: () => undefined })
+        : ctx.leases.acquire(threadId, leaseUdid);
       if (!lease.ok) return textError(lease.reason);
 
       try {
@@ -428,6 +449,8 @@ export function makeDriveTool(ctx: Ctx) {
         const result = await captureNow(ctx, args.label ?? null, undefined, {
           threadId,
           ...(context.projectId !== undefined ? { projectId: context.projectId } : {}),
+          udid: device.udid,
+          localOnly: true,
           signal: context.signal,
         });
         const image = await encodeForModel(ctx, result.frameId);

@@ -13,6 +13,7 @@ import {
 } from "../src/host/sim.js";
 import { createRemoteSimBridge } from "../src/sim/remote-sim.js";
 import { captureNow, makeRpcHandlers } from "../src/sim/rpc.js";
+import { makeCaptureTool, makeDriveTool } from "../src/sim/tools.js";
 import { makeCli } from "../src/sim/cli.js";
 import { LeaseRegistry } from "../src/sim/lease.js";
 import { MIGRATIONS, prepareConnection, type Db } from "../src/sim/store.js";
@@ -634,5 +635,75 @@ describe("createRemoteSimBridge", () => {
     });
     expect(allowedCross.exitCode).toBe(0);
     expect(allowedCross.stdout).toContain("Scaleway Mini");
+
+    // R1: liveCapture and simulator_drive stay local even in a remote-checkout thread.
+    (ctx.scopeForInvocation as ReturnType<typeof vi.fn>).mockResolvedValue(scope);
+    remote.capture.mockClear();
+    await expect(handlers.liveCapture({ threadId: "th_1" })).rejects.toThrow(
+      /capture host is not running/,
+    );
+    expect(remote.capture).not.toHaveBeenCalled();
+
+    const driveTool = makeDriveTool({
+      ...ctx,
+      live: {
+        ...ctx.live,
+        requireSocket: () => ({ send: vi.fn() }),
+      },
+    } as unknown as Ctx);
+    const driveRes = await driveTool.execute(
+      { steps: [{ kind: "wait", ms: 1 }] },
+      { threadId: "th_1", projectId: "proj_1" },
+    );
+    expect(driveRes.isError).toBe(true);
+    expect(remote.capture).not.toHaveBeenCalled();
+
+    // R1: simulator_capture for a remote-checkout thread does not contend with a local simulator lease.
+    const localLock = leases.acquire(UDID_2, "thr_other");
+    expect(localLock.ok).toBe(true);
+    const capTool = makeCaptureTool(ctx, undefined, {
+      capture: captureNow,
+      encode: vi.fn(async () => null),
+    });
+    const capRes = await capTool.execute({}, { threadId: "th_1", projectId: "proj_1" });
+    expect(capRes.isError).not.toBe(true);
+    expect(remote.capture).toHaveBeenCalledTimes(1);
+    if (localLock.ok) localLock.release();
+  });
+
+  it("isolates caller abort signals across concurrent listDevices probes (R3)", async () => {
+    let resolveCall!: (value: unknown) => void;
+    const hostClient: HostCaller = {
+      call: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveCall = resolve;
+          }),
+      ) as unknown as HostCaller["call"],
+    };
+    const bridge = createRemoteSimBridge({
+      hostClient,
+      listHosts: async () => [
+        { id: "host-local", name: "MacBook" },
+        { id: "host-mini", name: "Scaleway Mini" },
+      ],
+      serverHostId: async () => "host-local",
+    });
+
+    const controllerA = new AbortController();
+    const pA = bridge.listDevices(controllerA.signal);
+    const pB = bridge.listDevices();
+    controllerA.abort(new Error("caller A cancelled"));
+
+    const resA = await pA;
+    expect(resA[0]!.online).toBe(false);
+
+    resolveCall({
+      devices: [],
+      bootedUdids: [],
+      installedPlatforms: ["iOS"],
+    });
+    const resB = await pB;
+    expect(resB[0]!.online).toBe(true);
   });
 });
