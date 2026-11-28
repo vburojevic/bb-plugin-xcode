@@ -402,6 +402,41 @@ describe("server-side destructive authorization", () => {
     ).rejects.toThrow(/not confirmed/);
     expect(getLook(harness.db, "lk_keep")).not.toBeNull();
   });
+
+  it("does not mutate baselines or write onboarding files from raw RPC without host confirmation", async () => {
+    const harness = await load();
+    for (const statement of MIGRATIONS) harness.db.exec(statement);
+    insertLook(harness.db, {
+      id: "lk_base",
+      projectId: "proj_1",
+      scopeKey: "scope",
+      kind: "stills",
+      status: "ok",
+      commitSha: "abc1234",
+      branch: "main",
+      deviceKey: "device",
+      deviceUdid: null,
+      deviceName: null,
+      osVersion: null,
+      scale: null,
+      startedAt: 1,
+    });
+
+    await expect(
+      harness.callRpc("baselineSet", { lookId: "lk_base", threadId: "th_1", projectId: "proj_1" }),
+    ).rejects.toThrow(/not confirmed/);
+
+    await expect(
+      harness.callRpc("baselineClear", { threadId: "th_1", projectId: "proj_1" }),
+    ).rejects.toThrow(/not confirmed/);
+
+    const onboarded = (await harness.callRpc("onboardApply", {
+      threadId: "th_1",
+      projectId: "proj_1",
+    })) as { written: string[]; error: string | null };
+    expect(onboarded.written).toEqual([]);
+    expect(onboarded.error).toMatch(/not confirmed/);
+  });
 });
 
 describe("the gear menu's allowlist, at the RPC boundary", () => {

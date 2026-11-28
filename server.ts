@@ -632,18 +632,21 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     launcher,
     machineName,
     onShimStateKnown,
-    confirmHostAction: async (threadId, consent) => {
+    confirmHostAction: async (threadId, consent, signal) => {
       try {
-        const result = await bb.ui.requestInput({
-          threadId,
-          rendererId: "server-confirm",
-          title: consent.title,
-          payload: {
-            facts: consent.facts,
-            confirmLabel: consent.confirmLabel,
+        const result = await bb.ui.requestInput(
+          {
+            threadId,
+            rendererId: "server-confirm",
+            title: consent.title,
+            payload: {
+              facts: consent.facts,
+              confirmLabel: consent.confirmLabel,
+            },
+            timeoutMs: 120_000,
           },
-          timeoutMs: 120_000,
-        });
+          signal ? { signal } : undefined,
+        );
         return result.outcome === "submitted" && result.value === true;
       } catch {
         return false;

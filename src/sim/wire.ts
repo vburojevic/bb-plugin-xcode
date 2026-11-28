@@ -572,7 +572,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   // Host-owned confirmations are serialized so two destructive prompts cannot
   // race each other in one thread.
-  let hostConfirmationInFlight = false;
+  const confirmationsInFlight = new Set<string>();
 
   const confirmInThread = async (
     threadId: string,
@@ -739,14 +739,13 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
      */
     /** Ask a human, in the composer, before a destructive server action. */
     async confirmAction(hints, consent) {
-      if (hostConfirmationInFlight) return false;
       const threadId = confirmationThread(hints);
-      if (threadId === null) return false;
-      hostConfirmationInFlight = true;
+      if (threadId === null || confirmationsInFlight.has(threadId)) return false;
+      confirmationsInFlight.add(threadId);
       try {
         return await confirmInThread(threadId, consent);
       } finally {
-        hostConfirmationInFlight = false;
+        confirmationsInFlight.delete(threadId);
       }
     },
 

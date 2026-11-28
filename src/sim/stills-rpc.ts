@@ -187,9 +187,29 @@ export function makeStillsHandlers(ctx: Ctx) {
       };
     },
 
-    async baselineSet({ lookId }: { lookId: string }) {
+    async baselineSet({
+      lookId,
+      threadId,
+      projectId,
+    }: {
+      lookId: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const look = getLook(ctx.db, lookId);
       if (look === null) return { ok: false, replaced: null };
+      const hints = {
+        ...(typeof threadId === "string" ? { threadId } : {}),
+        ...(typeof projectId === "string" ? { projectId } : {}),
+      };
+      const approved = await ctx.confirmAction(hints, {
+        title: "Replace this project's preview baseline?",
+        facts: [`New baseline: ${lookId}`],
+        confirmLabel: "Set baseline",
+      });
+      if (!approved) {
+        throw new Error("Setting the baseline was not confirmed.");
+      }
       const existing = getBaseline(ctx.db, look.scopeKey, look.deviceKey);
       const replacedLook = existing === null ? null : getLook(ctx.db, existing.lookId);
       setBaseline(ctx.db, look.scopeKey, look.deviceKey, lookId, "user", Date.now());
@@ -201,7 +221,25 @@ export function makeStillsHandlers(ctx: Ctx) {
       return { ok: true, replaced: replacedLook?.commitSha ?? null };
     },
 
-    async baselineClear() {
+    async baselineClear({
+      threadId,
+      projectId,
+    }: {
+      threadId?: string | null;
+      projectId?: string | null;
+    } = {}) {
+      const hints = {
+        ...(typeof threadId === "string" ? { threadId } : {}),
+        ...(typeof projectId === "string" ? { projectId } : {}),
+      };
+      const approved = await ctx.confirmAction(hints, {
+        title: "Clear this project's preview baseline?",
+        facts: ["Future preview runs will compare against the previous run instead."],
+        confirmLabel: "Clear baseline",
+      });
+      if (!approved) {
+        throw new Error("Clearing the baseline was not confirmed.");
+      }
       const scope = await ctx.scopeForThread(null);
       if (scope === null) return { ok: false };
       const latest = latestLook(ctx.db, scope.scope.scopeKey, "stills");
@@ -256,7 +294,15 @@ export function makeStillsHandlers(ctx: Ctx) {
       return planOnboarding(ctx, project ?? null, wait === true);
     },
 
-    async onboardApply({ project }: { project?: string }) {
+    async onboardApply({
+      project,
+      threadId,
+      projectId,
+    }: {
+      project?: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       // Applying is always a foreground act, so it always waits.
       const plan = await planOnboarding(ctx, project ?? null, true);
       if (plan.conflict !== null) {
@@ -264,6 +310,26 @@ export function makeStillsHandlers(ctx: Ctx) {
       }
       if (plan.checkoutElsewhere !== null) {
         return { written: [], manualSteps: plan.manualSteps, error: plan.checkoutElsewhere };
+      }
+      const hints = {
+        ...(typeof threadId === "string" ? { threadId } : {}),
+        ...(typeof projectId === "string" ? { projectId } : {}),
+      };
+      const approved = await ctx.confirmAction(hints, {
+        title: "Write the Stills onboarding files?",
+        facts: [
+          `Checkout: ${plan.searched ?? "the resolved project checkout"}`,
+          ...plan.files.map((file) => `Create: ${file.relPath}`).slice(0, 20),
+          "Writes are create-only and will not replace existing files.",
+        ],
+        confirmLabel: "Write onboarding files",
+      });
+      if (!approved) {
+        return {
+          written: [],
+          manualSteps: plan.manualSteps,
+          error: "Stills onboarding was not confirmed.",
+        };
       }
       const written = await ctx.writeOnboardingFiles(plan.files);
       return { written, manualSteps: plan.manualSteps, error: null };

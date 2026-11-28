@@ -24,10 +24,13 @@ The focused security regression suites are:
 
 `bb xcode run` and the `xcode_build` tool execute only
 `/usr/bin/xcodebuild`. Their working directory and caller-selected input/output
-paths are confined, through real paths and existing symlink ancestors, to the
-invoking thread's checkout. Caller-provided result-stream and result-bundle
-paths are replaced with plugin-owned temporary paths. Host-mutating Xcode
-download, import, and provisioning modes are refused.
+paths (including Xcode 27 flags, `@path` response files, and multi-token compiler
+or search-path build settings) are confined, through real paths and existing
+symlink ancestors, to the invoking thread's checkout. Tilde and deferred `$VAR`
+expansions in path flags or path-like build settings are refused. Caller-provided
+result-stream and result-bundle paths are replaced with plugin-owned temporary
+paths. Host-mutating Xcode download, import, localization, license, `-IDE*`
+defaults override, and provisioning modes are refused.
 
 Children receive a small environment allowlist rather than the bb server's
 provider, plugin, and tunnel credentials. Stream reads, individual streamed
@@ -128,7 +131,8 @@ The child wrapper:
   and client-side reads;
 - scrubs any `execToken` from forwarded JSON as a second line of defence;
 - contains synchronous and asynchronous middleware failures inside the child;
-- uses private temporary storage and a curated environment;
+- uses private temporary storage, a curated environment, and delivers per-boot
+  capabilities over the private `stdin` pipe rather than environment variables;
 - exits on parent stdin EOF, SIGTERM, or SIGINT, with a supervisor SIGKILL
   fallback.
 
@@ -171,13 +175,15 @@ but is not a defence against another process running as the same OS user.
 Simulator model tools and every CLI surface that can reveal or control live or
 stored simulator content are disabled by default and require the
 `allowAgentCapture` setting. Tools re-check it on every invocation, so turning
-it off revokes an already-registered tool immediately. Erase, shutdown, purge,
-and Stills test-target execution are enforced server-side through host-owned
-confirmations; a raw RPC caller cannot bypass the frontend dialog.
+it off revokes an already-registered tool immediately. Erase, shutdown, purge, Stills test-target execution, onboarding file writes,
+and preview baseline changes are enforced server-side through host-owned
+confirmations; a raw RPC caller cannot bypass the frontend dialog. Confirmations
+are serialized per thread rather than globally across unrelated threads.
 
 Agent-facing simulator CLI actions that cross a checkout or host-state boundary
-also require host confirmation: writing a capture, running a Stills test target,
-applying onboarding files, and changing a baseline. The confirmation names the
+require those same host confirmations, and `bb xcode stop` re-verifies process
+identity and start time after confirmation (refusing shared Xcode build
+services) before signalling any local process. The confirmation names the
 resolved checkout or destination before the action proceeds.
 
 Agent status and failure tools are always confined to the invoking thread's

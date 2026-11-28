@@ -210,7 +210,8 @@ export function wrapForScrubbing(res) {
   };
 
   res.writeHead = (statusCode, ...rest) => {
-    const headers = rest.find((value) => typeof value === "object" && value !== null);
+    const headerIndex = rest.findIndex((value) => typeof value === "object" && value !== null);
+    const headers = headerIndex === -1 ? undefined : rest[headerIndex];
     const headerRecord = headers && !Array.isArray(headers) ? headers : null;
     const rawHeaders = Array.isArray(headers) ? headers : null;
     const explicitContentType = headerRecord
@@ -219,16 +220,24 @@ export function wrapForScrubbing(res) {
         ? rawHeaderValue(rawHeaders, "content-type")
         : undefined;
     const contentType = explicitContentType ?? res.getHeader("content-type");
+    let nextRest = rest;
     if (isJsonContentType(String(contentType ?? ""))) {
       enableBuffering();
       if (headerRecord) {
-        for (const key of Object.keys(headerRecord)) {
-          if (key.toLowerCase() === "content-length") delete headerRecord[key];
+        const copied = { ...headerRecord };
+        for (const key of Object.keys(copied)) {
+          if (key.toLowerCase() === "content-length") delete copied[key];
         }
+        nextRest = [...rest];
+        nextRest[headerIndex] = copied;
+      } else if (rawHeaders) {
+        const copied = [...rawHeaders];
+        removeRawHeader(copied, "content-length");
+        nextRest = [...rest];
+        nextRest[headerIndex] = copied;
       }
-      if (rawHeaders) removeRawHeader(rawHeaders, "content-length");
     }
-    return originalWriteHead(statusCode, ...rest);
+    return originalWriteHead(statusCode, ...nextRest);
   };
 
   res.write = (chunk, ...rest) => {
@@ -541,8 +550,87 @@ function fail(message) {
   process.exit(1);
 }
 
+const MAX_STARTUP_LINE_BYTES = 4096;
+const STARTUP_CREDENTIALS_TIMEOUT_MS = 5_000;
+
+/**
+ * Read per-boot credentials from the first JSON line on stdin, leaving stdin
+ * open afterwards so parent EOF still triggers shutdown.
+ *
+ * Falls back to `XCSIM_SECRET` / `XCSIM_STREAM_KEY` when provided in env so an
+ * older supervisor or direct test invocation still starts cleanly.
+ */
+function readStartupCredentials() {
+  if (typeof process.env.XCSIM_SECRET === "string" && process.env.XCSIM_SECRET !== "") {
+    return Promise.resolve({
+      secret: process.env.XCSIM_SECRET,
+      streamToken: process.env.XCSIM_STREAM_KEY ?? null,
+    });
+  }
+  return new Promise((resolve, reject) => {
+    let buffer = "";
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onError);
+    };
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+    const timer = setTimeout(
+      () => finish(reject, new Error("Timed out waiting for capture host credentials on stdin")),
+      STARTUP_CREDENTIALS_TIMEOUT_MS,
+    );
+    const onData = (chunk) => {
+      buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) {
+        if (Buffer.byteLength(buffer, "utf8") > MAX_STARTUP_LINE_BYTES) {
+          finish(reject, new Error("Startup credentials line exceeded limit"));
+        }
+        return;
+      }
+      const line = buffer.slice(0, newline).trim();
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        finish(reject, new Error("Startup credentials line is not valid JSON"));
+        return;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        finish(reject, new Error("Startup credentials payload must be an object"));
+        return;
+      }
+      finish(resolve, {
+        secret: typeof parsed.secret === "string" ? parsed.secret : undefined,
+        streamToken: typeof parsed.streamToken === "string" ? parsed.streamToken : null,
+      });
+    };
+    const onEnd = () => finish(reject, new Error("stdin closed before capture host credentials arrived"));
+    const onError = (error) => finish(reject, error);
+
+    process.stdin.on("data", onData);
+    process.stdin.on("end", onEnd);
+    process.stdin.on("error", onError);
+    process.stdin.resume();
+  });
+}
+
 async function main() {
-  const secret = process.env.XCSIM_SECRET;
+  let credentials;
+  try {
+    credentials = await readStartupCredentials();
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+    return;
+  }
+  const secret = credentials.secret;
   if (typeof secret !== "string" || secret.length < 32) {
     fail("XCSIM_SECRET is missing or too short");
     return;
@@ -550,7 +638,7 @@ async function main() {
   // Optional: without it, direct streaming is simply unavailable and the panel
   // keeps using the proxy. An old supervisor talking to a new host must not be
   // a failure to start.
-  const streamToken = process.env.XCSIM_STREAM_KEY ?? null;
+  const streamToken = credentials.streamToken ?? null;
   if (streamToken !== null && streamToken.length < 32) {
     fail("XCSIM_STREAM_KEY is too short");
     return;

@@ -175,9 +175,9 @@ export function useStills(lookId?: string) {
   const setBaseline = useCallback(async () => {
     const current = snapshot.summary?.lookId;
     if (current == null) return;
-    await client.call("baselineSet", { lookId: current });
+    await client.call("baselineSet", { lookId: current, threadId, projectId });
     refresh();
-  }, [client]);
+  }, [client, projectId, threadId]);
 
   const acceptIdentity = useCallback(
     async (identity: string) => {
@@ -190,14 +190,14 @@ export function useStills(lookId?: string) {
   );
 
   const applyOnboarding = useCallback(async () => {
-    const result = (await client.call("onboardApply", {})) as {
+    const result = (await client.call("onboardApply", { threadId, projectId })) as {
       written: string[];
       error: string | null;
     };
     if (result.error !== null) throw new Error(result.error);
     refresh();
     return result;
-  }, [client]);
+  }, [client, projectId, threadId]);
 
   return useMemo(
     () => ({ ...value, run, setBaseline, acceptIdentity, applyOnboarding, refresh: () => refresh(lookId) }),

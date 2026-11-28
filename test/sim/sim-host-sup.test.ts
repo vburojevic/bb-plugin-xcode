@@ -115,8 +115,16 @@ describe("spawning the capture host", () => {
     expect(execPath).toBe("/fake/Electron");
     expect(args).toEqual(["/fake/plugin/sim-host.mjs"]);
     expect(options.env.ELECTRON_RUN_AS_NODE).toBe("1");
-    // A secret is minted per boot and is long enough that the child accepts it.
-    expect(options.env.XCSIM_SECRET).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    // Secrets travel over stdin rather than env so same-user `ps eww` cannot read them.
+    expect(options.env.XCSIM_SECRET).toBeUndefined();
+    expect(options.env.XCSIM_STREAM_KEY).toBeUndefined();
+    const credsLine = (child.stdin.read() as Buffer).toString("utf8").trim();
+    const creds = JSON.parse(credsLine) as { secret: string; streamToken: string };
+    expect(creds.secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(creds.streamToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(handle.secret).toBe(creds.secret);
+    expect(handle.streamToken).toBe(creds.streamToken);
+    expect(child.stdin.writableEnded).toBe(false);
     // We own the port; there is nothing to discover from serve-sim's state files.
     expect(options.env.XCSIM_PORT).toBe("0");
     // Only the toolchain environment survives, and native scratch is private.
@@ -150,11 +158,10 @@ describe("spawning the capture host", () => {
     const secrets: string[] = [];
     for (let i = 0; i < 2; i += 1) {
       const child = fakeChild();
-      const spawnFn = vi.fn((_p: string, _a: string[], options: { env: NodeJS.ProcessEnv }) => {
-        secrets.push(options.env.XCSIM_SECRET ?? "");
-        return child;
-      });
+      const spawnFn = vi.fn(() => child);
       const started = startSimHost(deps(spawnFn), { onExit: () => {}, onLog: () => {} });
+      const credsLine = (child.stdin.read() as Buffer).toString("utf8").trim();
+      secrets.push((JSON.parse(credsLine) as { secret: string }).secret);
       child.stdout.push('{"ok":true,"port":1,"addon":true}\n');
       await started;
     }

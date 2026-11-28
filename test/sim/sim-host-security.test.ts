@@ -621,4 +621,21 @@ describe("the stream capability", () => {
     expect(isStreamRoute(`/helper/${UDID}/streamXmjpeg`)).toBe(false);
     expect(isStreamRoute("/exec")).toBe(false);
   });
+
+  it("does not mutate caller header objects when scrubbing JSON responses", async () => {
+    const sharedHeaders = {
+      "Content-Type": "application/json",
+      "Content-Length": "42",
+    };
+    const harness = await start(SECRET, null, (res) => {
+      res.writeHead(200, sharedHeaders);
+      res.end('{"execToken":"secret"}');
+    });
+    const response = await fetch(`${harness.base}/helper/${UDID}/health`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"execToken":"[redacted]"}');
+    expect(sharedHeaders["Content-Length"]).toBe("42");
+  });
 });

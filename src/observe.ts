@@ -56,7 +56,9 @@ const GIT_CACHE_TTL_MS = 15_000;
  */
 export async function readRootWorkspace(root: string): Promise<string | null> {
   try {
-    const xml = await readTextFileBounded(join(root, "info.plist"), MAX_ROOT_INFO_BYTES);
+    const xml = await readTextFileBounded(join(root, "info.plist"), MAX_ROOT_INFO_BYTES, {
+      noFollow: true,
+    });
     const plist = parsePlist(xml);
     const path = isRecord(plist) ? plist.WorkspacePath : undefined;
     return typeof path === "string" && path.startsWith("/") ? path : null;

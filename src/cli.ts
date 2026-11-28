@@ -8,11 +8,16 @@
 
 import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 
 import type { Collector } from "./collector";
 import { destinationLabel } from "./destination";
 import { formatDuration } from "./duration";
+import {
+  readProcessIdentity,
+  START_TIME_TOLERANCE_MS,
+  type ReadIdentity,
+} from "./host/identity";
 import type { BuildLauncher } from "./launcher";
 import { durationMs, type Run } from "./model";
 import { describeRun, type PresentOptions } from "./present";
@@ -59,7 +64,10 @@ export interface CliDeps {
   confirmHostAction(
     threadId: string,
     consent: { title: string; facts: string[]; confirmLabel: string },
+    signal?: AbortSignal,
   ): Promise<boolean>;
+  /** Process identity reader for local `stop`; defaults to `/bin/ps`. */
+  readIdentity?: ReadIdentity;
 }
 
 /**
@@ -132,10 +140,19 @@ export function createCli(deps: CliDeps) {
     // a symlinked `~/Git`) never matched its own builds. A path that does not
     // exist on this machine (a checkout on another host) keeps its resolved
     // form, exactly as before.
-    const cwd = await physicalPath(ctx.cwd);
-    const root = await physicalPath(scope.path);
-    return pathIsUnder(cwd, root) ? scope : null;
+    const resolved = await resolveScopePair(ctx.cwd, scope.path, scope.hostId !== null);
+    if (resolved === null) return null;
+    return pathIsUnder(resolved.cwd, resolved.root) ? scope : null;
   };
+
+  const confirm = (
+    threadId: string,
+    consent: { title: string; facts: string[]; confirmLabel: string },
+    signal?: AbortSignal,
+  ): Promise<boolean> =>
+    signal === undefined
+      ? deps.confirmHostAction(threadId, consent)
+      : deps.confirmHostAction(threadId, consent, signal);
 
   const mayReadRun = (run: Run | null, scope: InvocationScope): run is Run =>
     run !== null &&
@@ -261,17 +278,21 @@ export function createCli(deps: CliDeps) {
         ...(ctx.cwd !== undefined ? { cwd: ctx.cwd } : {}),
       });
       const machine = target.machineName;
-      const approved = await deps.confirmHostAction(ctx.threadId, {
-        title: machine ? `Run xcodebuild on ${machine}?` : "Run xcodebuild on the host?",
-        facts: [
-          ...(machine ? [`Machine: ${machine}`] : []),
-          `Checkout: ${root}`,
-          `Command: ${argv.join(" ").slice(0, 500)}`,
-          `Xcode projects can run build phases, package plugins, compiler plugins, and tests as your user on ${machine ?? "the host"}.`,
-        ],
-        confirmLabel: "Run xcodebuild",
-      });
-      if (!approved) {
+      const approved = await confirm(
+        ctx.threadId,
+        {
+          title: machine ? `Run xcodebuild on ${machine}?` : "Run xcodebuild on the host?",
+          facts: [
+            ...(machine ? [`Machine: ${machine}`] : []),
+            `Checkout: ${root}`,
+            `Command: ${argv.join(" ").slice(0, 500)}`,
+            `Xcode projects can run build phases, package plugins, compiler plugins, and tests as your user on ${machine ?? "the host"}.`,
+          ],
+          confirmLabel: "Run xcodebuild",
+        },
+        ctx.signal,
+      );
+      if (!approved || ctx.signal?.aborted) {
         return {
           exitCode: 1,
           stderr: "The host xcodebuild run was not confirmed.\n",
@@ -404,13 +425,19 @@ export function createCli(deps: CliDeps) {
      * pid to something else entirely. Checking the live snapshot first means
      * the worst case is refusing to stop a build, not SIGTERMing a stranger.
      */
-    const alive = deps.collector
+    const liveActivity = deps.collector
       .getLastActivities()
-      .some((activity) => activity.pid === target.pid);
-    if (!alive) {
+      .find((activity) => activity.pid === target.pid);
+    if (!liveActivity) {
       return {
         exitCode: 1,
         stderr: `Run ${id} claims pid ${target.pid}, but no such Xcode process is running.\n`,
+      };
+    }
+    if (liveActivity.isDaemon) {
+      return {
+        exitCode: 1,
+        stderr: `Run ${id} is running inside Xcode's shared build service; stop it from Xcode instead.\n`,
       };
     }
     if (ctx.threadId === undefined) {
@@ -420,17 +447,46 @@ export function createCli(deps: CliDeps) {
           "Stopping a host build requires a bb thread so a person can confirm it.\n",
       };
     }
-    const approved = await deps.confirmHostAction(ctx.threadId, {
-      title: "Stop this host Xcode build?",
-      facts: [
-        `Run: ${target.id}`,
-        `Process: ${target.pid}`,
-        `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
-      ],
-      confirmLabel: "Stop build",
-    });
-    if (!approved) {
+    const approved = await confirm(
+      ctx.threadId,
+      {
+        title: "Stop this host Xcode build?",
+        facts: [
+          `Run: ${target.id}`,
+          `Process: ${target.pid}`,
+          `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
+        ],
+        confirmLabel: "Stop build",
+      },
+      ctx.signal,
+    );
+    if (!approved || ctx.signal?.aborted) {
       return { exitCode: 1, stderr: `Stopping ${id} was not confirmed.\n` };
+    }
+    // Re-verify process identity after confirmation so a pid recycled during
+    // the prompt window is never signalled.
+    const readIdentity = deps.readIdentity ?? readProcessIdentity;
+    let identity;
+    try {
+      identity = await readIdentity(target.pid);
+    } catch {
+      return {
+        exitCode: 1,
+        stderr: `Could not verify process ${target.pid} before stopping it.\n`,
+      };
+    }
+    const expectedStart = liveActivity.startedAt ?? target.startedAt;
+    if (
+      identity === null ||
+      identity.command === null ||
+      identity.startedAt === null ||
+      !/\bxcodebuild\b/.test(identity.command) ||
+      Math.abs(identity.startedAt - expectedStart) > START_TIME_TOLERANCE_MS
+    ) {
+      return {
+        exitCode: 1,
+        stderr: `Process ${target.pid} is no longer the same xcodebuild process, so it was not signalled.\n`,
+      };
     }
     try {
       process.kill(target.pid, "SIGTERM");
@@ -454,17 +510,21 @@ export function createCli(deps: CliDeps) {
       };
     }
     const machine = deps.machineName(target.hostId!) ?? target.hostId!;
-    const approved = await deps.confirmHostAction(ctx.threadId, {
-      title: `Stop this Xcode build on ${machine}?`,
-      facts: [
-        `Run: ${target.id}`,
-        `Machine: ${machine}`,
-        `Process: ${target.pid}`,
-        `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
-      ],
-      confirmLabel: "Stop build",
-    });
-    if (!approved) {
+    const approved = await confirm(
+      ctx.threadId,
+      {
+        title: `Stop this Xcode build on ${machine}?`,
+        facts: [
+          `Run: ${target.id}`,
+          `Machine: ${machine}`,
+          `Process: ${target.pid}`,
+          `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
+        ],
+        confirmLabel: "Stop build",
+      },
+      ctx.signal,
+    );
+    if (!approved || ctx.signal?.aborted) {
       return { exitCode: 1, stderr: `Stopping ${target.id} was not confirmed.\n` };
     }
     const result = await deps.launcher.stopRemote(target);
@@ -623,7 +683,7 @@ export function createCli(deps: CliDeps) {
                 stderr: "The invoking checkout does not match this thread, so the host shim was not changed.\n",
               };
             }
-            const approved = await deps.confirmHostAction(
+            const approved = await confirm(
               ctx.threadId!,
               {
                 title:
@@ -643,8 +703,9 @@ export function createCli(deps: CliDeps) {
                 confirmLabel:
                   action === "install" ? "Install shim" : "Remove shim",
               },
+              ctx.signal,
             );
-            if (!approved) {
+            if (!approved || ctx.signal?.aborted) {
               return {
                 exitCode: 1,
                 stderr: `Shim ${action} was not confirmed.\n`,
@@ -677,13 +738,45 @@ export function capOutput(text: string): string {
     : `${text.slice(0, 200_000)}\n… truncated …\n`;
 }
 
-/** The real path when it exists here, otherwise the resolved one. */
-async function physicalPath(path: string): Promise<string> {
-  const resolved = resolve(path);
+/**
+ * Compare cwd against the scope root.
+ *
+ * Remote checkouts do not live on this Mac's disk, so they compare lexically
+ * with POSIX normalization. Local checkouts resolve through `realpath` so
+ * symlink aliases match and broken/looping symlinks fail closed instead of
+ * falling back to lexical comparison against a real checkout.
+ */
+async function resolveScopePair(
+  rawCwd: string,
+  rawRoot: string,
+  isRemote: boolean,
+): Promise<{ cwd: string; root: string } | null> {
+  if (isRemote) {
+    return { cwd: posix.resolve(rawCwd), root: posix.resolve(rawRoot) };
+  }
+  const resolvedCwd = resolve(rawCwd);
+  const resolvedRoot = resolve(rawRoot);
+  const [cwdResult, rootResult] = await Promise.all([
+    tryRealpath(resolvedCwd),
+    tryRealpath(resolvedRoot),
+  ]);
+  if (cwdResult.kind === "error" || rootResult.kind === "error") return null;
+  if (rootResult.kind === "ok") {
+    return cwdResult.kind === "ok" ? { cwd: cwdResult.path, root: rootResult.path } : null;
+  }
+  // Both paths are absent on disk (e.g., synthetic fixtures in unit tests).
+  return cwdResult.kind === "enoent" ? { cwd: resolvedCwd, root: resolvedRoot } : null;
+}
+
+async function tryRealpath(
+  path: string,
+): Promise<{ kind: "ok"; path: string } | { kind: "enoent" } | { kind: "error" }> {
   try {
-    return await realpath(resolved);
-  } catch {
-    return resolved;
+    return { kind: "ok", path: await realpath(path) };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? { kind: "enoent" }
+      : { kind: "error" };
   }
 }
 

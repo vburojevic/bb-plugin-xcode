@@ -97,6 +97,49 @@ describe("the tracked build execution boundary", () => {
     await expect(
       validateBuildArguments(["/usr/bin/xcodebuild", "SYMROOT=$(HOME)/Products", "build"], root, root),
     ).rejects.toThrow(/deferred variable expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "SYMROOT=$HOME/Products", "build"], root, root),
+    ).rejects.toThrow(/deferred variable expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-derivedDataPath", "~/Derived", "build"], root, root),
+    ).rejects.toThrow(/tilde expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-derivedDataPath", "$HOME/Derived", "build"], root, root),
+    ).rejects.toThrow(/deferred variable expansion/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-IDECustomDerivedDataLocation=/tmp/x", "build"], root, root),
+    ).rejects.toThrow(/IDE defaults overrides/);
+    for (const option of ["-importLocalizations", "-convert-project", "-license"]) {
+      await expect(validateBuildArguments(["/usr/bin/xcodebuild", option], root, root)).rejects.toThrow(
+        /not available/,
+      );
+    }
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", "-codesizeProfileOutputDir", outside, "build"], root, root),
+    ).rejects.toThrow(/must stay inside/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `@${join(outside, "args.txt")}`, "build"], root, root),
+    ).rejects.toThrow(/must stay inside/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `-only-testing:@${join(outside, "tests.txt")}`, "test"], root, root),
+    ).rejects.toThrow(/must stay inside/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `OTHER_CFLAGS=-I${outside}`, "build"], root, root),
+    ).rejects.toThrow(/build-setting path/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `OTHER_SWIFT_FLAGS=-plugin-path ${outside}`, "build"], root, root),
+    ).rejects.toThrow(/build-setting path/);
+    await expect(
+      validateBuildArguments(["/usr/bin/xcodebuild", `HEADER_SEARCH_PATHS=App ${outside}`, "build"], root, root),
+    ).rejects.toThrow(/build-setting path/);
+    // Benign compiler flags without escaping paths remain allowed.
+    await expect(
+      validateBuildArguments(
+        ["/usr/bin/xcodebuild", "OTHER_SWIFT_FLAGS=-O -warnings-as-errors -DDEBUG", "build"],
+        root,
+        root,
+      ),
+    ).resolves.toBeUndefined();
   });
 });
 

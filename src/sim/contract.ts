@@ -461,11 +461,22 @@ export const rpcContract = defineRpcContract({
       .strict(),
   },
   baselineSet: {
-    input: z.object({ lookId: z.string() }).strict(),
+    input: z
+      .object({
+        lookId: z.string(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ ok: z.boolean(), replaced: z.string().nullable() }).strict(),
   },
   baselineClear: {
-    input: z.null(),
+    input: z
+      .object({
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ ok: z.boolean() }).strict(),
   },
   onboardPlan: {
@@ -478,7 +489,13 @@ export const rpcContract = defineRpcContract({
     output: onboardPlanSchema,
   },
   onboardApply: {
-    input: z.object({ project: z.string().optional() }).strict(),
+    input: z
+      .object({
+        project: z.string().optional(),
+        threadId: z.string().nullable().optional(),
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
     output: z.object({ written: z.array(z.string()), manualSteps: z.array(z.string()), error: z.string().nullable() }).strict(),
   },
   /**

@@ -103,7 +103,7 @@ export class HostWatch {
       // A `-resultBundlePath` is relative to the build's own directory, which
       // only this Mac knows; the server stores what it is told as the path.
       const bundle = absoluteFrom(activity.resultBundlePath, activity.cwd);
-      if (bundle !== null && isUnder(bundle, this.buildsDir)) continue;
+      if (bundle !== null && (await isUnderReal(bundle, this.buildsDir))) continue;
       // Only a path a build named joins the bundles it may read; one found on
       // disk is read where it was found, under that root's fence, or not at all.
       if (bundle !== null && !activity.resultBundleFound) await this.remember(bundle);
@@ -159,7 +159,7 @@ export class HostWatch {
       for (const file of files) {
         let xml: string;
         try {
-          xml = await readTextFileBounded(file.path, MAX_LOG_MANIFEST_BYTES);
+          xml = await readTextFileBounded(file.path, MAX_LOG_MANIFEST_BYTES, { noFollow: true });
         } catch {
           unread = true;
           continue;
@@ -356,6 +356,19 @@ function isCleanAbsolute(path: string): boolean {
 
 function isUnder(path: string, base: string): boolean {
   return path === base || path.startsWith(`${base}/`);
+}
+
+/** True when `path` is inside `base` lexically or after resolving symlinks on either side. */
+async function isUnderReal(path: string, base: string): Promise<boolean> {
+  if (isUnder(path, base)) return true;
+  const realBase = await realpath(base).catch(() => null);
+  if (realBase === null) return false;
+  if (isUnder(path, realBase)) return true;
+  const realPath = await realpath(path).catch(async () => {
+    const realParent = await realpath(dirname(path)).catch(() => null);
+    return realParent === null ? null : join(realParent, basename(path));
+  });
+  return realPath !== null && isUnder(realPath, realBase);
 }
 
 async function isDirectory(path: string): Promise<boolean> {
