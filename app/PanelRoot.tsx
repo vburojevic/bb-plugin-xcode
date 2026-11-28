@@ -97,7 +97,11 @@ function SegmentButton({
       aria-label={label}
       variant={active ? "secondary" : "ghost"}
       size="sm"
-      className="h-7 gap-1.5 px-2 pointer-coarse:h-9 pointer-coarse:px-2.5"
+      className={
+        compact
+          ? "h-7 gap-1 px-1.5 pointer-coarse:h-9 pointer-coarse:px-2"
+          : "h-7 gap-1.5 px-2 pointer-coarse:h-9 pointer-coarse:px-2.5"
+      }
       onClick={onClick}
     >
       <Icon name={icon} className="size-3.5" />

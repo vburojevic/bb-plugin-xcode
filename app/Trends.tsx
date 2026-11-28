@@ -55,6 +55,12 @@ interface TrendsData {
 
 const CHART_HEIGHT = 224;
 
+// bb themes do not guarantee --chart-* variables; fall back to live host
+// semantic tokens so Trends stays legible in light, dark, and custom themes.
+const DURATION_COLOR = "var(--chart-1, var(--primary))";
+const PASSED_COLOR = "var(--chart-2, var(--success, oklch(0.72 0.16 150)))";
+const FAILED_COLOR = "var(--chart-5, var(--destructive))";
+
 function nonNegativeFinite(value: number): number {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
@@ -183,8 +189,8 @@ function DurationChart({ data }: { data: readonly DurationEntry[] }) {
       >
         <defs>
           <linearGradient id={`dur-${gradientId}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--chart-1)" stopOpacity={0.2} />
-            <stop offset="100%" stopColor="var(--chart-1)" stopOpacity={0} />
+            <stop offset="0%" stopColor={DURATION_COLOR} stopOpacity={0.22} />
+            <stop offset="100%" stopColor={DURATION_COLOR} stopOpacity={0} />
           </linearGradient>
         </defs>
 
@@ -247,7 +253,7 @@ function DurationChart({ data }: { data: readonly DurationEntry[] }) {
           <path
             d={lineD}
             fill="none"
-            stroke="var(--chart-1)"
+            stroke={DURATION_COLOR}
             strokeWidth={2}
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -259,7 +265,7 @@ function DurationChart({ data }: { data: readonly DurationEntry[] }) {
             cx={points[0].x}
             cy={points[0].y}
             r={3.5}
-            fill="var(--chart-1)"
+            fill={DURATION_COLOR}
           />
         ) : null}
 
@@ -278,7 +284,7 @@ function DurationChart({ data }: { data: readonly DurationEntry[] }) {
               cx={activePoint.pt.x}
               cy={activePoint.pt.y}
               r={4}
-              fill="var(--chart-1)"
+              fill={DURATION_COLOR}
               stroke="var(--background)"
               strokeWidth={2}
             />
@@ -309,7 +315,7 @@ function DurationChart({ data }: { data: readonly DurationEntry[] }) {
             <span className="flex items-center gap-1.5 text-muted-foreground">
               <span
                 className="h-2.5 w-2.5 shrink-0 rounded-[2px]"
-                style={{ backgroundColor: "var(--chart-1)" }}
+                style={{ backgroundColor: DURATION_COLOR }}
               />
               Duration
             </span>
@@ -506,10 +512,10 @@ function DailyOutcomesChart({ data }: { data: readonly DailyEntry[] }) {
           return (
             <g key={bar.entry.day}>
               {passedPath ? (
-                <path d={passedPath} fill="var(--chart-2)" />
+                <path d={passedPath} fill={PASSED_COLOR} />
               ) : null}
               {failedPath ? (
-                <path d={failedPath} fill="var(--chart-5)" />
+                <path d={failedPath} fill={FAILED_COLOR} />
               ) : null}
             </g>
           );
@@ -547,7 +553,7 @@ function DailyOutcomesChart({ data }: { data: readonly DailyEntry[] }) {
             <span className="flex items-center gap-1.5 text-muted-foreground">
               <span
                 className="h-2.5 w-2.5 shrink-0 rounded-[2px]"
-                style={{ backgroundColor: "var(--chart-2)" }}
+                style={{ backgroundColor: PASSED_COLOR }}
               />
               Passed
             </span>
@@ -559,7 +565,7 @@ function DailyOutcomesChart({ data }: { data: readonly DailyEntry[] }) {
             <span className="flex items-center gap-1.5 text-muted-foreground">
               <span
                 className="h-2.5 w-2.5 shrink-0 rounded-[2px]"
-                style={{ backgroundColor: "var(--chart-5)" }}
+                style={{ backgroundColor: FAILED_COLOR }}
               />
               Failed
             </span>
@@ -665,14 +671,14 @@ export function Trends({ projectId }: { projectId: string | null }) {
               <span className="flex items-center gap-1.5">
                 <span
                   className="h-2 w-2 rounded-[2px]"
-                  style={{ backgroundColor: "var(--chart-2)" }}
+                  style={{ backgroundColor: PASSED_COLOR }}
                 />
                 Passed
               </span>
               <span className="flex items-center gap-1.5">
                 <span
                   className="h-2 w-2 rounded-[2px]"
-                  style={{ backgroundColor: "var(--chart-5)" }}
+                  style={{ backgroundColor: FAILED_COLOR }}
                 />
                 Failed
               </span>

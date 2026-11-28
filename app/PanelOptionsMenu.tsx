@@ -73,7 +73,7 @@ export function PanelOptionsMenu({ onOpenDoctor }: { onOpenDoctor?: () => void }
   return (
     <DropdownMenu onOpenChange={load}>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="sm" aria-label="Panel options" className="pointer-coarse:size-9">
+        <Button variant="ghost" size="sm" aria-label="Panel options" className="w-8 px-0 pointer-coarse:h-9 pointer-coarse:w-8">
           <Icon name="Settings" className="size-4" />
         </Button>
       </DropdownMenuTrigger>
