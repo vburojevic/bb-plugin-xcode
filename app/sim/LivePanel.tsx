@@ -38,8 +38,9 @@ import type { StreamEvent } from "./touch-channel";
 import { useStream } from "./useStream";
 import { RetryBudget } from "./reconnect-policy";
 import {
+  clearLivePanelVisibility,
   submitLiveStreamSample,
-  syncLiveVisibleReattach,
+  syncLivePanelVisibility,
   type DeviceList,
   type LiveState,
 } from "./useLive";
@@ -75,6 +76,8 @@ export interface LivePanelProps {
   controls?: React.ReactNode;
   /** False when hosted in a hidden thread side-panel tab; pauses stream & reattach. */
   tabVisible?: boolean;
+  /** Raw rejecting start promise used for automatic parked-host reattach. */
+  onReattach?: (udid: string) => Promise<unknown>;
 }
 
 export function LivePanel({
@@ -90,6 +93,7 @@ export function LivePanel({
   belowMeta,
   controls,
   tabVisible = true,
+  onReattach,
 }: LivePanelProps) {
   const [streamFailed, setStreamFailed] = useState(false);
   const [manualRetry, setManualRetry] = useState(0);
@@ -155,7 +159,7 @@ export function LivePanel({
         manualRetry={manualRetry}
         onStats={onStreamStats}
         tabVisible={tabVisible}
-        onReattach={onStart}
+        onReattach={onReattach ?? ((udid) => Promise.resolve(onStart(udid)))}
       />
 
       {meta !== null ? (
@@ -207,7 +211,7 @@ interface LiveFrameProps {
   /** Reports the rung and event-derived health for the meta line. */
   onStats: (source: StreamSource | null, telemetry: LiveStreamSample | null) => void;
   tabVisible: boolean;
-  onReattach: (udid: string) => void | Promise<unknown>;
+  onReattach: (udid: string) => Promise<unknown>;
 }
 
 function LiveFrame({
@@ -237,9 +241,21 @@ function LiveFrame({
 
   const documentVisible = useDocumentVisible();
   const visible = documentVisible && tabVisible;
+  const panelTokenRef = useRef<symbol | null>(null);
+  panelTokenRef.current ??= Symbol("live-panel");
+  const onReattachRef = useRef(onReattach);
+  onReattachRef.current = onReattach;
+  const stateRef = useRef(state);
+  stateRef.current = state;
   useEffect(() => {
-    syncLiveVisibleReattach(state, visible, onReattach);
-  }, [state, visible, onReattach]);
+    syncLivePanelVisibility(panelTokenRef.current!, state, visible, (udid) =>
+      onReattachRef.current(udid),
+    );
+  }, [state, visible]);
+  useEffect(() => {
+    const token = panelTokenRef.current!;
+    return () => clearLivePanelVisibility(token, stateRef.current);
+  }, []);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const viewerId = useRef<string | null>(null);

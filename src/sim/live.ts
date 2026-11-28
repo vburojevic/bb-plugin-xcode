@@ -195,9 +195,12 @@ export class LiveService {
       this.session.kind = "host-restarted";
       this.session.reason = null;
       this.clearReconnectTimer();
-      // Reconnect only while someone is watching, with backoff and a circuit
-      // breaker so a broken native addon cannot spin a tight fork loop.
-      if (this.viewers > 0 && this.crashTimestamps.length < MAX_AUTO_RECONNECT_CRASHES) {
+      // Reconnect while someone is watching (including a proxied viewer whose
+      // stream just closed on child exit and is inside the 15s idle grace window),
+      // with backoff and a circuit breaker so a broken native addon cannot spin
+      // a tight fork loop.
+      const viewerActive = this.viewers > 0 || this.viewerIdleTimer !== null;
+      if (viewerActive && this.crashTimestamps.length < MAX_AUTO_RECONNECT_CRASHES) {
         const udid = this.session.device.udid;
         const delay =
           AUTO_RECONNECT_DELAYS_MS[
@@ -205,7 +208,8 @@ export class LiveService {
           ]!;
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
-          if (this.disposed || this.viewers === 0 || this.session?.device.udid !== udid) return;
+          const stillActive = this.viewers > 0 || this.viewerIdleTimer !== null;
+          if (this.disposed || !stillActive || this.session?.device.udid !== udid) return;
           detach(
             () => this.attach(udid),
             (error) => this.deps.log("error", `could not reconnect after a capture host restart: ${describe(error)}`),

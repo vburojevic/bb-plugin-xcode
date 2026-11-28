@@ -241,12 +241,15 @@ class OdiffServerWorker {
       const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
       this.rl = rl;
       rl.on("line", (line) => {
-        let parsed: OdiffServerResponse;
+        if (line.length > 64 * 1024) return;
+        let parsedRaw: unknown;
         try {
-          parsed = JSON.parse(line) as OdiffServerResponse;
+          parsedRaw = JSON.parse(line);
         } catch {
           return;
         }
+        if (typeof parsedRaw !== "object" || parsedRaw === null) return;
+        const parsed = parsedRaw as OdiffServerResponse;
         if (parsed.ready === true && !this.ready) {
           this.ready = true;
           finishInit();
@@ -296,6 +299,19 @@ class OdiffServerWorker {
         child.kill("SIGTERM");
       } catch {
         // Already gone.
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Already gone.
+            }
+          }
+        }, 1_000);
+        killTimer.unref?.();
+        child.once("exit", () => clearTimeout(killTimer));
       }
     }
     const pending = this.pending;

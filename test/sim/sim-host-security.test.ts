@@ -21,6 +21,7 @@ import {
   isStreamRoute,
   isWebSocketAllowed,
   MAX_SCRUBBED_JSON_BYTES,
+  MAX_SNAPSHOT_RESPONSES,
   scrubExecToken,
   SECRET_HEADER,
   secretMatches,
@@ -682,5 +683,43 @@ describe("the stream capability", () => {
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('{"execToken":"[redacted]"}');
     expect(sharedHeaders["Content-Length"]).toBe("42");
+  });
+
+  it("caps concurrent snapshot.jpg captures independently and recovers when slots free", async () => {
+    const resolvers: Array<() => void> = [];
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const harness = await start(SECRET, null, undefined, {
+      snapshotJpeg: () =>
+        new Promise<Buffer>((resolve) => {
+          resolvers.push(() => resolve(jpeg));
+        }),
+    });
+
+    const inFlight = Array.from({ length: MAX_SNAPSHOT_RESPONSES }, () =>
+      fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+        headers: { [SECRET_HEADER]: SECRET },
+      }),
+    );
+    while (resolvers.length < MAX_SNAPSHOT_RESPONSES) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    const overflow = await fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(overflow.status).toBe(503);
+
+    for (const release of resolvers.splice(0)) release();
+    const settled = await Promise.all(inFlight);
+    expect(settled.map((r) => r.status)).toEqual(Array(MAX_SNAPSHOT_RESPONSES).fill(200));
+
+    const nextReq = fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    while (resolvers.length < 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    resolvers.splice(0).forEach((release) => release());
+    expect((await nextReq).status).toBe(200);
   });
 });

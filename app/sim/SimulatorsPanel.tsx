@@ -89,6 +89,7 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
           toast.error(error instanceof Error ? error.message : String(error));
         })
       }
+      onReattach={live.start}
       onRefresh={live.refresh}
       onStall={live.reportStall}
       onAlive={live.reportAlive}

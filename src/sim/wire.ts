@@ -441,11 +441,18 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
         );
       }
 
-      const project = await detection.resolve({
+      const detectRequest = {
         checkoutPath: scope.scope.checkoutPath,
         relPath: candidate.relPath,
         scheme: settings.scheme,
-      });
+      };
+      const cachedProject = detection.peekFresh(detectRequest);
+      const project =
+        cachedProject !== null &&
+        cachedProject.scheme !== null &&
+        cachedProject.snapshotTestTarget !== null
+          ? cachedProject
+          : await detection.refreshNow(detectRequest);
       if (project === null) {
         throw new Error(`Could not inspect ${candidate.relPath} with xcodebuild.`);
       }

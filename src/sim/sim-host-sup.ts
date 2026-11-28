@@ -23,7 +23,7 @@ export const SIM_HOST_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 /** The sentence the panel shows when it does not. */
 export const NO_HANDSHAKE = "The capture host did not start.";
 
-const BITRATE_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+const BITRATE_PATTERN = /^\d+(?:\.\d+)?$/;
 
 /**
  * Validate an optional `SERVE_SIM_MAX_BITRATE` (Mbps) override before passing

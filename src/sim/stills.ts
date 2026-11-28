@@ -277,7 +277,7 @@ async function runStillsInner(input: StillsRunInput): Promise<StillsRunResult> {
     dirname(sourceXctestrunPath),
     `${TEMP_XCTESTRUN_PREFIX}${input.lookId}.xctestrun`,
   );
-  await copyFile(sourceXctestrunPath, xctestrunPath);
+  await copyFile(sourceXctestrunPath, xctestrunPath, constants.COPYFILE_EXCL);
 
   let manifest: string[] = [];
   let manifestRan = false;

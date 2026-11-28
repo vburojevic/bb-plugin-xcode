@@ -296,6 +296,22 @@ describe("the crash count", () => {
     await service.dispose();
   });
 
+  it("still auto-reconnects a proxied viewer whose stream closed on host exit", async () => {
+    const service = await streamingService();
+    vi.useFakeTimers();
+
+    // Simulate a proxied stream closing right when the child dies: viewers drops
+    // to 0 and the 15s viewer-idle grace timer starts before the 500ms backoff fires.
+    mocks.state.exitHandler!({ code: 1, signal: null, expected: false });
+    service.noteViewerClosed();
+    expect(service.state().kind).toBe("host-restarted");
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.state.startDevice).toHaveBeenCalledTimes(2);
+
+    await service.dispose();
+  });
+
   it("ignores duplicate start calls for the same device while already booting", async () => {
     let releaseBoot!: () => void;
     mocks.state.startDevice.mockImplementationOnce(

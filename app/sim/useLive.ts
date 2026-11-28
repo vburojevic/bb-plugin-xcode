@@ -145,18 +145,31 @@ function touchChannel(): TouchChannel {
  */
 let stepChain: Promise<unknown> = Promise.resolve();
 const visibleReattach = new VisibleReattachGate();
+const visibleLivePanels = new Set<symbol>();
 
 /**
- * Re-attach a parked capture host only when a `LivePanel` is actually mounted
- * and visible. Running this inside `useLive()` caused the Stills and Doctor
- * tabs to wake the capture host every 15 seconds while nobody was watching Live.
+ * Re-attach a parked capture host only when at least one `LivePanel` is
+ * mounted and visible. Tracking mounted panels in a set prevents a hidden
+ * `ThreadSimulator` tab from clearing the deduplication gate for a visible
+ * `SimulatorsPanel` (and vice versa), while stopping Stills/Doctor tabs from
+ * waking the capture host every 15 seconds.
  */
-export function syncLiveVisibleReattach(
+export function syncLivePanelVisibility(
+  panelToken: symbol,
   state: LiveState | null,
   visible: boolean,
-  start: (udid: string) => void | Promise<unknown>,
+  onReattach: (udid: string) => Promise<unknown>,
 ): void {
-  visibleReattach.update(state, visible, (udid) => Promise.resolve(start(udid)));
+  if (visible) visibleLivePanels.add(panelToken);
+  else visibleLivePanels.delete(panelToken);
+  visibleReattach.update(state, visibleLivePanels.size > 0, onReattach);
+}
+
+export function clearLivePanelVisibility(panelToken: symbol, state: LiveState | null): void {
+  visibleLivePanels.delete(panelToken);
+  if (visibleLivePanels.size === 0) {
+    visibleReattach.update(state, false, () => Promise.resolve());
+  }
 }
 
 /**
@@ -243,6 +256,7 @@ export function resetLiveStore(): void {
   touches = null;
   stepChain = Promise.resolve();
   visibleReattach.reset();
+  visibleLivePanels.clear();
   listeners.clear();
 }
 

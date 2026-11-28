@@ -46,6 +46,7 @@ export const INTERNAL_AVCC_HEADER = "x-xcode-simulators-internal-avcc";
 export const MAX_CONTROL_BODY_BYTES = 4096;
 export const MAX_SCRUBBED_JSON_BYTES = 8 * 1024 * 1024;
 export const MAX_PIXEL_RESPONSES = 4;
+export const MAX_SNAPSHOT_RESPONSES = 2;
 export const AVCC_UPSTREAM_HEADERS_TIMEOUT_MS = 5_000;
 export const SNAPSHOT_TIMEOUT_MS = 5_000;
 
@@ -333,6 +334,7 @@ export function createFilteredServer(
   // the startup handshake, where the parent or a log collector might retain it.
   const internalKey = options.internalKey ?? randomBytes(32).toString("base64url");
   let activePixels = 0;
+  let activeSnapshots = 0;
   const viewersByDevice = new Map();
   let server;
 
@@ -474,6 +476,17 @@ export function createFilteredServer(
         refuse(res, 503, "Snapshot capture unavailable");
         return;
       }
+      if (activeSnapshots >= MAX_SNAPSHOT_RESPONSES) {
+        refuse(res, 503, "Too many simulator snapshots");
+        return;
+      }
+      activeSnapshots += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        activeSnapshots = Math.max(0, activeSnapshots - 1);
+      };
       Promise.resolve()
         .then(() => options.snapshotJpeg(udid))
         .then((bytes) => {
@@ -507,7 +520,8 @@ export function createFilteredServer(
             return;
           }
           refuse(res, 503, "Snapshot capture failed");
-        });
+        })
+        .finally(release);
       return;
     }
 

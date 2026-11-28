@@ -137,7 +137,7 @@ The child wrapper:
 - exits on parent stdin EOF, SIGTERM, or SIGINT, with a supervisor SIGKILL
   fallback.
 
-`serve-sim` is pinned exactly to `0.1.46`. Updating it requires re-running the
+`serve-sim` is pinned exactly to `0.1.49`. Updating it requires re-running the
 route-policy and response-scrubbing tests against the new middleware.
 
 ## Private simulator transport

@@ -41,12 +41,12 @@ import {
 } from "../../src/sim/stills.js";
 import {
   changeFrequenciesBatch,
-  changeFrequency,
   identityHistory,
   insertLook,
   insertVerdicts,
   listFrames,
 } from "../../src/sim/frames.js";
+import { DetectCache } from "../../src/sim/detect-cache.js";
 import {
   applyThreshold,
   compareCheaply,
@@ -558,7 +558,7 @@ exit 22
 });
 
 describe("batched frame queries", () => {
-  it("matches single-identity changeFrequency and respects window across multiple looks", () => {
+  it("computes changeFrequenciesBatch and respects window across multiple looks", () => {
     const { db } = scratch();
     const statuses: Record<string, Array<"unchanged" | "changed" | "layout-changed">> = {
       "preview:A.png": ["changed", "unchanged", "layout-changed", "changed", "unchanged", "changed"],
@@ -588,12 +588,47 @@ describe("batched frame queries", () => {
       ["preview:A.png", "preview:B.png", "preview:Missing.png"],
       4,
     );
-    expect(batch.get("preview:A.png")).toEqual(changeFrequency(db, "scope", "preview:A.png", 4));
-    expect(batch.get("preview:B.png")).toEqual(changeFrequency(db, "scope", "preview:B.png", 4));
     expect(batch.get("preview:A.png")).toEqual({ changedRuns: 3, totalRuns: 4 });
     expect(batch.get("preview:B.png")).toEqual({ changedRuns: 1, totalRuns: 4 });
     expect(batch.has("preview:Missing.png")).toBe(false);
     db.close();
+  });
+
+  it("bypasses cached failures and incomplete entries via peekFresh + refreshNow", async () => {
+    let calls = 0;
+    const req = { checkoutPath: "/repo", relPath: "App.xcodeproj", scheme: "" };
+    const cache = new DetectCache(
+      async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("transient xcodebuild failure");
+        return {
+          shape: "xcodeproj",
+          relPath: "App.xcodeproj",
+          schemes: ["App"],
+          targets: ["App", "AppPreviewTests"],
+          scheme: "App",
+          appTarget: "App",
+          snapshotTestTarget: calls === 2 ? null : "AppPreviewTests",
+        };
+      },
+      () => {},
+    );
+
+    // Panel-side resolve caches failure as null, while peekFresh reports null so
+    // foreground startStills calls refreshNow() and recovers immediately.
+    expect(await cache.resolve(req)).toBeNull();
+    expect(cache.peekFresh(req)).toBeNull();
+    const second = await cache.refreshNow(req);
+    expect(second?.snapshotTestTarget).toBeNull();
+    expect(calls).toBe(2);
+
+    const refreshed = await cache.refreshNow(req);
+    expect(refreshed?.snapshotTestTarget).toBe("AppPreviewTests");
+    expect(calls).toBe(3);
+    expect(cache.peekFresh(req)?.snapshotTestTarget).toBe("AppPreviewTests");
+
+    cache.clear();
+    expect(cache.peekFresh(req)).toBeNull();
   });
 
   it("loads identityHistory with full look metadata and verdicts in one query", async () => {

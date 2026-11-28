@@ -413,6 +413,7 @@ export function makeStillsHandlers(ctx: Ctx) {
         };
       }
       const written = await ctx.writeOnboardingFiles(scope, plan.files);
+      ctx.detection.clear();
       return { written, manualSteps: plan.manualSteps, error: null };
     },
   };

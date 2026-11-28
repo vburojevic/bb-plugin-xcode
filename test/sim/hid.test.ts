@@ -17,7 +17,6 @@ import {
   HidSocket,
   KEY_LEFT_GUI,
   KEY_LEFT_SHIFT,
-  KEY_V,
   MAX_LIVE_QUEUE,
   normalizeOrientation,
   TAG,
@@ -433,21 +432,24 @@ describe("the socket", () => {
   it("caps oversized live queues while preserving begin and end boundaries", async () => {
     const { hid, ws } = await openedSocket();
     const flood = [
-      { kind: "touch" as const, phase: "begin" as const, x: 0.5, y: 0.5, t: 0 },
-      ...Array.from({ length: MAX_LIVE_QUEUE + 500 }, (_, i) => ({
+      { kind: "touch" as const, phase: "begin" as const, x: 0.1, y: 0.2, t: 0 },
+      ...Array.from({ length: MAX_LIVE_QUEUE + 500 }, () => ({
         kind: "touch" as const,
         phase: "move" as const,
         x: 0.5,
         y: 0.5,
-        t: i + 1,
+        t: 0,
       })),
-      { kind: "touch" as const, phase: "end" as const, x: 0.5, y: 0.5, t: MAX_LIVE_QUEUE + 501 },
+      { kind: "touch" as const, phase: "end" as const, x: 0.8, y: 0.9, t: 0 },
     ];
     expect(hid.streamLive(flood)).toBe(true);
-    // Close immediately to verify pending queue clears and no further replay runs.
-    hid.close();
+    await settle();
     const frames = touchFrames(ws);
-    expect(frames.length).toBeLessThanOrEqual(2);
+    expect(frames.length).toBeGreaterThan(2);
+    expect(frames.length).toBeLessThanOrEqual(MAX_LIVE_QUEUE);
+    expect(frames[0]).toMatchObject({ type: "begin", x: 0.1, y: 0.2 });
+    expect(frames.at(-1)).toMatchObject({ type: "end", x: 0.8, y: 0.9 });
+    hid.close();
   });
 
   it("releases shift and command modifiers best-effort if sending the inner key fails", async () => {
@@ -477,6 +479,5 @@ describe("the socket", () => {
       { type: "down", usage: KEY_LEFT_GUI },
       { type: "up", usage: KEY_LEFT_GUI },
     ]);
-    expect(KEY_V).toBe(0x19);
   });
 });

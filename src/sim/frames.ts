@@ -627,34 +627,8 @@ export function listVerdicts(db: Db, lookId: string): Verdict[] {
 }
 
 /**
- * How often one identity changed across its last N runs — the flaky fact.
- *
- * Returns the counts rather than a boolean, because the panel says "changed in
- * 3 of the last 5 runs" and that is shorter than defending the word "flaky".
- */
-export function changeFrequency(
-  db: Db,
-  scopeKey: string,
-  identity: string,
-  window: number,
-): { changedRuns: number; totalRuns: number } {
-  const rows = db
-    .prepare(
-      `SELECT v.status FROM verdicts v
-       JOIN looks l ON l.id = v.look_id
-       WHERE v.identity = ? AND l.scope_key = ? AND l.kind = 'stills' AND l.status = 'ok'
-       ORDER BY l.started_at DESC LIMIT ?`,
-    )
-    .all(identity, scopeKey, window) as Array<{ status: string }>;
-  const changedRuns = rows.filter(
-    (row) => row.status === "changed" || row.status === "layout-changed",
-  ).length;
-  return { changedRuns, totalRuns: rows.length };
-}
-
-/**
- * Batch version of `changeFrequency` across many identities using one window
- * query per chunk, eliminating the N+1 query loop in `summarizeLook`.
+ * How often each identity changed across its last N runs — the flaky fact —
+ * computed in a single window query per chunk, eliminating N+1 loops.
  */
 export function changeFrequenciesBatch(
   db: Db,
