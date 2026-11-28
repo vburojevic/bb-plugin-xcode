@@ -24,9 +24,10 @@ The focused security regression suites are:
 
 `bb xcode run` and the `xcode_build` tool execute only
 `/usr/bin/xcodebuild`. Their working directory and caller-selected input/output
-paths (including Xcode 27 flags, `@path` response files, and multi-token compiler
-or search-path build settings) are confined, through real paths and existing
-symlink ancestors, to the invoking thread's checkout. Tilde and deferred `$VAR`
+paths (including Xcode 27 flags, `@path` response files, and multi-token compiler,
+linker, or search-path build settings) are confined component-by-component through
+`lstat`/`readlink` to the invoking thread's checkout, refusing dangling symlinks
+and `<symlink>/..` escapes. Tilde and deferred `$VAR`
 expansions in path flags or path-like build settings are refused. Caller-provided
 result-stream and result-bundle paths are replaced with plugin-owned temporary
 paths. Host-mutating Xcode download, import, localization, license, `-IDE*`

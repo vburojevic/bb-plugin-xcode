@@ -25,10 +25,14 @@ export interface DiffTileProps {
 
 export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
   const [showingBase, setShowingBase] = useState(false);
-  const [imgBroken, setImgBroken] = useState(false);
-  const [maskBroken, setMaskBroken] = useState(false);
+  const [brokenImgUrl, setBrokenImgUrl] = useState<string | null>(null);
+  const [brokenMaskUrl, setBrokenMaskUrl] = useState<string | null>(null);
   const frame = row.frame;
   const ratio = row.diffRatio;
+  const activeSrc =
+    frame === null ? null : ((showingBase ? row.baseUrl : null) ?? frame.thumbUrl ?? frame.url);
+  const imgBroken = activeSrc !== null && brokenImgUrl === activeSrc;
+  const maskBroken = row.maskUrl !== null && brokenMaskUrl === row.maskUrl;
 
   return (
     <figure className="group relative overflow-hidden rounded-md border">
@@ -44,9 +48,10 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
           // and an instant swap under reduced motion.
           onPointerDown={() => setShowingBase(true)}
           onPointerUp={() => setShowingBase(false)}
+          onPointerCancel={() => setShowingBase(false)}
           onPointerLeave={() => setShowingBase(false)}
         >
-          {frame === null || imgBroken ? (
+          {frame === null || activeSrc === null || imgBroken ? (
             <div
               className="bbxs-skeleton w-full"
               style={{
@@ -57,10 +62,10 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
           ) : (
             <>
               <img
-                src={(showingBase ? row.baseUrl : null) ?? frame.thumbUrl ?? frame.url}
+                src={activeSrc}
                 alt=""
                 loading="lazy"
-                onError={() => setImgBroken(true)}
+                onError={() => setBrokenImgUrl(activeSrc)}
                 className="bbxs-tile-crossfade block w-full"
                 style={{ aspectRatio: `${frame.width} / ${frame.height}` }}
               />
@@ -73,7 +78,7 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
                   src={row.maskUrl}
                   alt=""
                   aria-hidden
-                  onError={() => setMaskBroken(true)}
+                  onError={() => setBrokenMaskUrl(row.maskUrl)}
                   className="bbxs-mask"
                 />
               ) : null}
@@ -119,7 +124,8 @@ function Side({
   height: number | null;
   label: string;
 }) {
-  const [broken, setBroken] = useState(false);
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const broken = url !== null && brokenUrl === url;
   return (
     <div className="min-w-0 flex-1">
       {url === null || broken ? (
@@ -135,7 +141,7 @@ function Side({
           src={url}
           alt=""
           loading="lazy"
-          onError={() => setBroken(true)}
+          onError={() => setBrokenUrl(url)}
           className="block w-full"
         />
       )}

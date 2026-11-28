@@ -2,8 +2,8 @@ import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
 
 /**
- * The suite defaults to pure Node: parsers, the reconciler, and an in-memory
- * SQLite. Component tests opt into jsdom explicitly via `// @vitest-environment jsdom`.
+ * The suite runs in pure Node: parsers, the reconciler, and an in-memory
+ * SQLite. No DOM environment is needed.
  */
 export default defineConfig({
   resolve: {

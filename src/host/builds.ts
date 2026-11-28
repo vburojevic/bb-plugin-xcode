@@ -814,7 +814,7 @@ export class HostBuilds {
         if (exit) {
           // Let the tail catch whatever xcodebuild flushed as it exited.
           await delay(Math.min(400, pollMs * 2));
-          entry.progress = await reader.drain(entry.progress);
+          entry.progress = reader.flush(await reader.drain(entry.progress));
           await emitIfChanged(true);
           await hooks.emitExited(await this.settle(record, exit)).catch(() => undefined);
           return;
@@ -1026,10 +1026,18 @@ export class HostBuilds {
     for (const name of await this.listDirs()) {
       if (recorded.has(name) || this.pendingStarts.has(name)) continue;
       const dir = this.dirFor(name);
+      const hadSlot = this.slots.has(name);
       const recovered = await this.recover(name);
+      if (!hadSlot && !this.watches.has(name) && !this.pendingStarts.has(name)) {
+        this.slots.delete(name);
+      }
       const modifiedAt = await stat(dir).then((info) => info.mtimeMs).catch(() => now);
       const age = now - modifiedAt;
-      if (recovered.kind === "launching" || age < Math.max(retention.maxAgeMs, LAUNCH_SETTLE_MS)) {
+      if (
+        recovered.kind === "launching" ||
+        recovered.kind === "record" ||
+        age < Math.max(retention.maxAgeMs, LAUNCH_SETTLE_MS)
+      ) {
         result.remaining += 1;
         continue;
       }
@@ -1135,6 +1143,14 @@ class StreamReader {
     }
   }
 
+  flush(progress: StreamProgress): StreamProgress {
+    const tail = this.carry + this.decoder.end();
+    this.carry = "";
+    if (tail === "") return progress;
+    const event = parseStreamLine(tail);
+    return event ? applyStreamEvent(progress, event) : progress;
+  }
+
   async close(): Promise<void> {
     await this.handle?.close().catch(() => undefined);
     this.handle = null;
@@ -1192,7 +1208,7 @@ async function readPid(path: string): Promise<number | null> {
 async function readProgress(path: string): Promise<StreamProgress> {
   const reader = new StreamReader(path);
   try {
-    return await reader.drain(emptyProgress());
+    return reader.flush(await reader.drain(emptyProgress()));
   } finally {
     await reader.close();
   }

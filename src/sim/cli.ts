@@ -17,8 +17,10 @@
  * simulator network endpoint. The main bb panel owns that surface.
  */
 import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
-import { realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { assertConfinedFsPath } from "../build-security.js";
+import { pathIsUnder } from "../scopes.js";
 import type { Ctx } from "./context.js";
 import { overallState } from "./preflight.js";
 import { SimctlError } from "./devices.js";
@@ -201,10 +203,12 @@ export function forInvocation(ctx: Ctx, cliCtx: CliContext): Ctx {
     // `cwd` is the weakest rung in `resolveScopeFor`, so a thread or project
     // hint still wins when one exists.
     scopeForInvocation: (handlerHints) =>
-      ctx.scopeForInvocation({
-        ...handlerHints,
-        ...(cliCtx.cwd === undefined ? {} : { cwd: cliCtx.cwd }),
-      }),
+      hasInvocationCheckout
+        ? ctx.scopeForInvocation({
+            ...hints,
+            ...handlerHints,
+          })
+        : Promise.resolve(null),
   };
 }
 
@@ -420,19 +424,18 @@ async function shot(ctx: Ctx, argv: string[], cliCtx: CliContext): Promise<CliRe
     const rootPath = scope.scope.checkoutPath;
     const base = cliCtx.cwd ?? rootPath;
     const target = resolve(base, out);
-    const fromRoot = relative(rootPath, target);
-    if (fromRoot === ".." || fromRoot.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(fromRoot)) {
+    if (!pathIsUnder(target, rootPath)) {
       return { exitCode: 1, stderr: "--out must stay inside this thread's checkout.\n" };
     }
     if (scope.checkoutElsewhere === null) {
-      const confined = await checkLocalOutputContainment(rootPath, target);
+      const confined = await checkLocalOutputContainment(rootPath, base, out);
       if (confined !== null) return { exitCode: 1, stderr: `${confined}\n` };
     }
     output = { path: target, rootPath };
     const approved = await ctx.confirmAction(
       {
         threadId: cliCtx.threadId,
-        projectId: cliCtx.projectId,
+        projectId: cliCtx.projectId ?? scope.projectId,
       },
       {
         title: "Write this simulator capture into the checkout?",
@@ -900,41 +903,35 @@ function demoBannerCommand(ctx: Ctx, argv: string[]): CliResult {
 }
 
 /**
- * When the checkout lives on this machine, verify symlink ancestors of `--out`
- * stay inside the real checkout root before prompting or writing.
+ * When the checkout lives on this machine, verify symlink ancestors and
+ * dangling targets of `--out` stay inside the real checkout root before
+ * prompting or writing.
  */
-async function checkLocalOutputContainment(rootPath: string, target: string): Promise<string | null> {
+async function checkLocalOutputContainment(
+  rootPath: string,
+  base: string,
+  out: string,
+): Promise<string | null> {
   let realRoot: string;
+  let realBase: string;
   try {
     realRoot = await realpath(rootPath);
+    realBase = await realpath(base);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     // Unit tests with synthetic paths have no checkout on disk; fail closed on
     // any real filesystem error such as ELOOP or EACCES.
     return code === "ENOENT" ? null : "--out could not be verified inside this thread's checkout.";
   }
-  let candidate = target;
-  for (;;) {
-    try {
-      await stat(candidate);
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        return "--out could not be verified inside this thread's checkout.";
-      }
-    }
-    const parent = dirname(candidate);
-    if (parent === candidate) return "--out must stay inside this thread's checkout.";
-    candidate = parent;
+  if (!pathIsUnder(realBase, realRoot)) {
+    return "--out must stay inside this thread's checkout.";
   }
   try {
-    const realExisting = await realpath(candidate);
-    const rel = relative(realRoot, realExisting);
-    if (rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(rel)) {
-      return "--out resolves through a path outside this thread's checkout.";
-    }
+    await assertConfinedFsPath("--out", out, realRoot, realBase);
     return null;
-  } catch {
-    return "--out could not be verified inside this thread's checkout.";
+  } catch (error) {
+    return error instanceof Error
+      ? error.message
+      : "--out could not be verified inside this thread's checkout.";
   }
 }

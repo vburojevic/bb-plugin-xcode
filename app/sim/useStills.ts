@@ -183,10 +183,15 @@ export function useStills(lookId?: string) {
     async (identity: string) => {
       const current = snapshot.summary?.lookId;
       if (current == null) return;
-      await client.call("stillsAcceptIdentity", { lookId: current, identity });
+      await client.call("stillsAcceptIdentity", {
+        lookId: current,
+        identity,
+        threadId,
+        projectId,
+      });
       refresh();
     },
-    [client],
+    [client, projectId, threadId],
   );
 
   const applyOnboarding = useCallback(async () => {

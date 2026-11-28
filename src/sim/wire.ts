@@ -379,6 +379,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       return {
         scope,
         projectId,
+        hostId,
         checkoutElsewhere: describeCheckoutLocation(
           locateCheckout(resolvedHostId, hostId, summaries),
         ),
@@ -763,13 +764,13 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       publish("look");
     },
 
-    async writeOnboardingFiles(files) {
-      const scope = await scopeForThread(null);
-      if (scope === null) return [];
+    async writeOnboardingFiles(scope, files) {
       const root = scope.scope.checkoutPath;
+      const hostId = scope.hostId ?? undefined;
       const written: string[] = [];
       for (const file of files) {
         const result = await bb.sdk.files.write({
+          ...(hostId === undefined ? {} : { hostId }),
           path: `${root}/${file.relPath}`,
           rootPath: root,
           content: file.contents,

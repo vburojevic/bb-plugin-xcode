@@ -19,6 +19,8 @@ import type { LeaseOutcome } from "./lease.js";
 export interface ThreadScope {
   scope: Scope;
   projectId: string;
+  /** Which bb host owns this checkout, or `null` when unspecified. */
+  hostId?: string | null;
   /** `null` when the checkout is on this machine or we could not tell. */
   checkoutElsewhere: string | null;
 }
@@ -153,8 +155,11 @@ export interface Ctx {
   /** The demo banner state, when one is armed and unexpired. */
   demo(): import("./demos.js").DemoBannerState | null;
   setDemo(state: import("./demos.js").DemoBannerState | null): void;
-  /** Write the onboarding files into the checkout, through bb.sdk.files. */
-  writeOnboardingFiles(files: ReadonlyArray<{ relPath: string; contents: string }>): Promise<string[]>;
+  /** Write the onboarding files into the resolved checkout, through bb.sdk.files. */
+  writeOnboardingFiles(
+    scope: ThreadScope,
+    files: ReadonlyArray<{ relPath: string; contents: string }>,
+  ): Promise<string[]>;
   /**
    * Write a stored frame to a path on the machine that invoked the CLI.
    *

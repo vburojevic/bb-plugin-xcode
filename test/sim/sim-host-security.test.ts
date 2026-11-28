@@ -311,7 +311,7 @@ describe("the allow list", () => {
     );
     const outcome = await Promise.race([
       request,
-      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 100)),
+      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 1_000)),
     ]);
     controller.abort();
     await request;

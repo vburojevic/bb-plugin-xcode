@@ -556,17 +556,8 @@ const STARTUP_CREDENTIALS_TIMEOUT_MS = 5_000;
 /**
  * Read per-boot credentials from the first JSON line on stdin, leaving stdin
  * open afterwards so parent EOF still triggers shutdown.
- *
- * Falls back to `XCSIM_SECRET` / `XCSIM_STREAM_KEY` when provided in env so an
- * older supervisor or direct test invocation still starts cleanly.
  */
 function readStartupCredentials() {
-  if (typeof process.env.XCSIM_SECRET === "string" && process.env.XCSIM_SECRET !== "") {
-    return Promise.resolve({
-      secret: process.env.XCSIM_SECRET,
-      streamToken: process.env.XCSIM_STREAM_KEY ?? null,
-    });
-  }
   return new Promise((resolve, reject) => {
     let buffer = "";
     let settled = false;
