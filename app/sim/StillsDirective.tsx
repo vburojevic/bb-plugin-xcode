@@ -24,7 +24,11 @@
  * never used as a path.
  */
 import { useEffect, useState } from "react";
-import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_ImageLightbox as ImageLightbox,
+  useBbNavigate,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import type { rpcContract } from "../../src/sim/wire";
 import { LOOK_ID_PATTERN } from "../../src/sim/model.js";
@@ -47,6 +51,7 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
   const [summary, setSummary] = useState<LookSummary | null>(null);
   const [failed, setFailed] = useState(false);
   const [brokenImages, setBrokenImages] = useState<ReadonlySet<string>>(() => new Set());
+  const [lightboxIdentity, setLightboxIdentity] = useState<string | null>(null);
 
   useEffect(() => {
     if (!valid) return;
@@ -73,6 +78,12 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
   const changed = summary.rows.filter(
     (row) => row.status === "changed" || row.status === "layout-changed",
   );
+  const zoomable = changed.slice(0, MAX_TILES).filter((row) => row.frame !== null);
+  const lightboxIndex =
+    lightboxIdentity === null
+      ? -1
+      : zoomable.findIndex((row) => row.identity === lightboxIdentity);
+  const lightboxRow = lightboxIndex >= 0 ? (zoomable[lightboxIndex] ?? null) : null;
   // A look whose frames are gone still has its verdicts: pruning removes the
   // pixels, not the record. Require at least one row so a failed/empty look
   // with zero rows does not claim it was pruned.
@@ -107,16 +118,23 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
                   aria-label="This frame is no longer on disk"
                 />
               ) : (
-                <img
-                  src={row.frame.thumbUrl ?? row.frame.url}
-                  alt=""
-                  loading="lazy"
-                  onError={() =>
-                    setBrokenImages((prev) => new Set([...prev, row.identity]))
-                  }
-                  className="w-full rounded border"
-                  style={{ aspectRatio: `${row.frame.width} / ${row.frame.height}` }}
-                />
+                <button
+                  type="button"
+                  onClick={() => setLightboxIdentity(row.identity)}
+                  aria-label={`Open ${row.displayName}`}
+                  className="block w-full overflow-hidden rounded border transition-opacity hover:opacity-90"
+                >
+                  <img
+                    src={row.frame.thumbUrl ?? row.frame.url}
+                    alt=""
+                    loading="lazy"
+                    onError={() =>
+                      setBrokenImages((prev) => new Set([...prev, row.identity]))
+                    }
+                    className="block w-full"
+                    style={{ aspectRatio: `${row.frame.width} / ${row.frame.height}` }}
+                  />
+                </button>
               )}
               <figcaption className="mt-0.5 truncate text-[10px] text-muted-foreground">
                 {row.displayName}
@@ -143,6 +161,28 @@ export function StillsDirective({ attributes, source }: StillsDirectiveProps) {
           Open in the panel
         </Button>
       </div>
+
+      <ImageLightbox
+        isOpen={lightboxRow !== null}
+        imageSrc={lightboxRow?.frame?.url ?? null}
+        imageAlt={lightboxRow?.displayName ?? ""}
+        title={lightboxRow?.displayName ?? "Changed preview"}
+        hasMultipleImages={zoomable.length > 1}
+        previousDisabled={lightboxIndex <= 0}
+        nextDisabled={lightboxIndex < 0 || lightboxIndex >= zoomable.length - 1}
+        navigationStatus={
+          lightboxIndex < 0 ? undefined : `${lightboxIndex + 1} / ${zoomable.length}`
+        }
+        onPrevious={() => {
+          if (lightboxIndex > 0) setLightboxIdentity(zoomable[lightboxIndex - 1]!.identity);
+        }}
+        onNext={() => {
+          if (lightboxIndex >= 0 && lightboxIndex + 1 < zoomable.length) {
+            setLightboxIdentity(zoomable[lightboxIndex + 1]!.identity);
+          }
+        }}
+        onClose={() => setLightboxIdentity(null)}
+      />
     </div>
   );
 }

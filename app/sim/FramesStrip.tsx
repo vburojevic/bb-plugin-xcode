@@ -7,6 +7,7 @@
  * is a better confirmation than a notification that covers it.
  */
 import { useState } from "react";
+import { experimental_ImageLightbox as ImageLightbox } from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatAgo } from "../../src/sim/format.js";
@@ -41,19 +42,29 @@ export function describeFrame(frame: StripFrame, now: number): string {
 
 export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
   const [brokenIds, setBrokenIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   if (frames.length === 0) return null;
+
+  const activeIndex =
+    lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < frames.length
+      ? lightboxIndex
+      : null;
+  const activeFrame = activeIndex === null ? null : (frames[activeIndex] ?? null);
 
   return (
     <div className="border-t px-2 py-2">
       <ul className="flex gap-2 overflow-x-auto pb-1" aria-label="Recent captures">
-        {frames.map((frame) => (
+        {frames.map((frame, index) => (
           <li key={frame.id} className="shrink-0">
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
                   type="button"
                   className="block overflow-hidden rounded-md border transition-opacity hover:opacity-80"
-                  onClick={() => onOpen?.(frame)}
+                  onClick={() => {
+                    if (onOpen) onOpen(frame);
+                    else setLightboxIndex(index);
+                  }}
                   aria-label={describeFrame(frame, now)}
                 >
                   {frame.thumbUrl === null || brokenIds.has(frame.id) ? (
@@ -86,6 +97,20 @@ export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
           </li>
         ))}
       </ul>
+
+      <ImageLightbox
+        isOpen={activeFrame !== null}
+        imageSrc={activeFrame?.url ?? null}
+        imageAlt={activeFrame ? describeFrame(activeFrame, now) : ""}
+        title={activeFrame ? describeFrame(activeFrame, now) : "Captured frame"}
+        hasMultipleImages={frames.length > 1}
+        previousDisabled={activeIndex === null || activeIndex <= 0}
+        nextDisabled={activeIndex === null || activeIndex >= frames.length - 1}
+        navigationStatus={activeIndex === null ? undefined : `${activeIndex + 1} / ${frames.length}`}
+        onPrevious={() => setLightboxIndex((i) => (i !== null && i > 0 ? i - 1 : i))}
+        onNext={() => setLightboxIndex((i) => (i !== null && i + 1 < frames.length ? i + 1 : i))}
+        onClose={() => setLightboxIndex(null)}
+      />
     </div>
   );
 }

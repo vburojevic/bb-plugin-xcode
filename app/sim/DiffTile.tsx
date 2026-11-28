@@ -21,9 +21,10 @@ export interface DiffTileProps {
   row: VerdictRow;
   onOpenFilmstrip: () => void;
   onAccept: () => void;
+  onZoom?: () => void;
 }
 
-export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
+export function DiffTile({ row, onOpenFilmstrip, onAccept, onZoom }: DiffTileProps) {
   const [showingBase, setShowingBase] = useState(false);
   const [brokenImgUrl, setBrokenImgUrl] = useState<string | null>(null);
   const [brokenMaskUrl, setBrokenMaskUrl] = useState<string | null>(null);
@@ -102,6 +103,11 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept }: DiffTileProps) {
       </figcaption>
 
       <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-end gap-1 bg-gradient-to-t from-black/40 to-transparent p-1 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+        {onZoom && frame !== null ? (
+          <Button size="sm" variant="secondary" className="h-6 px-2 text-[11px]" onClick={onZoom}>
+            Zoom
+          </Button>
+        ) : null}
         <Button size="sm" variant="secondary" className="h-6 px-2 text-[11px]" onClick={onOpenFilmstrip}>
           Filmstrip
         </Button>

@@ -69,17 +69,27 @@ export interface OnboardPlan {
   searched: string | null;
 }
 
+export interface BaselineInfo {
+  lookId: string | null;
+  setAt: number | null;
+  setBy: string | null;
+  commitSha: string | null;
+  identityCount: number;
+}
+
 interface Snapshot {
   summary: LookSummary | null;
   plan: OnboardPlan | null;
+  baseline: BaselineInfo | null;
   error: string | null;
 }
 
-const EMPTY: Snapshot = { summary: null, plan: null, error: null };
+const EMPTY: Snapshot = { summary: null, plan: null, baseline: null, error: null };
 let snapshot: Snapshot = EMPTY;
 const listeners = new Set<() => void>();
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 let rpc: Rpc | null = null;
+let scopeHints: { threadId?: string | null; projectId?: string | null } = {};
 let inFlight = false;
 let hasQueued = false;
 let queuedLookId: string | undefined = undefined;
@@ -100,16 +110,22 @@ function refresh(lookId?: string): void {
   }
   inFlight = true;
   const seq = ++requestSeq;
+  const scope = {
+    threadId: scopeHints.threadId ?? null,
+    projectId: scopeHints.projectId ?? null,
+  };
   Promise.allSettled([
-    client.call("stillsLatest", lookId === undefined ? {} : { lookId }),
-    client.call("onboardPlan", {}),
+    client.call("stillsLatest", lookId === undefined ? scope : { lookId, ...scope }),
+    client.call("onboardPlan", scope),
+    client.call("baselineShow", scope),
   ])
-    .then(([latest, plan]) => {
+    .then(([latest, plan, baseline]) => {
       if (seq !== requestSeq) return;
       const patch: Partial<Snapshot> = { error: null };
       if (latest.status === "fulfilled") patch.summary = latest.value as LookSummary;
       else patch.error = describe(latest.reason);
       if (plan.status === "fulfilled") patch.plan = plan.value as OnboardPlan;
+      if (baseline.status === "fulfilled") patch.baseline = baseline.value as BaselineInfo;
       emit(patch);
     })
     .finally(() => {
@@ -130,6 +146,7 @@ function describe(error: unknown): string {
 export function resetStillsStore(): void {
   snapshot = EMPTY;
   rpc = null;
+  scopeHints = {};
   inFlight = false;
   hasQueued = false;
   queuedLookId = undefined;
@@ -151,6 +168,7 @@ export function useStills(lookId?: string) {
   const client = useRpc<typeof rpcContract>();
   const { threadId, projectId } = useBbContext();
   rpc = client;
+  scopeHints = { threadId, projectId };
 
   const value = useSyncExternalStore(
     (listener) => {
@@ -161,7 +179,7 @@ export function useStills(lookId?: string) {
     () => snapshot,
   );
 
-  useEffect(() => refresh(lookId), [lookId]);
+  useEffect(() => refresh(lookId), [lookId, threadId, projectId]);
 
   useRealtime("simulator-changed", (payload: unknown) => {
     if ((payload as { kind?: string } | null)?.kind === "look") refresh(lookId);

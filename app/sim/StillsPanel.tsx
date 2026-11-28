@@ -15,6 +15,7 @@
  * be under the cursor when a panel springs open.
  */
 import { useState } from "react";
+import { experimental_ImageLightbox as ImageLightbox } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
@@ -49,6 +50,7 @@ export function StillsPanel({
   baselineReplaces,
 }: StillsPanelProps) {
   const [showRekeyOnly, setShowRekeyOnly] = useState(false);
+  const [lightboxIdentity, setLightboxIdentity] = useState<string | null>(null);
 
   if (!isOnboarded) return <>{onboarding}</>;
   if (summary === null) return <div className="bbxs-skeleton m-4 h-40" aria-hidden />;
@@ -59,6 +61,12 @@ export function StillsPanel({
     (row) => row.status === "changed" || row.status === "layout-changed",
   );
   const visibleChanged = showRekeyOnly ? changed.filter((row) => !row.flaky) : changed;
+  const zoomableRows = visibleChanged.filter((row) => row.frame !== null);
+  const lightboxIndex =
+    lightboxIdentity === null
+      ? -1
+      : zoomableRows.findIndex((row) => row.identity === lightboxIdentity);
+  const lightboxRow = lightboxIndex >= 0 ? (zoomableRows[lightboxIndex] ?? null) : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -148,6 +156,7 @@ export function StillsPanel({
                     row={row}
                     onOpenFilmstrip={() => onOpenFilmstrip(row.identity)}
                     onAccept={() => onAcceptIdentity(row.identity)}
+                    onZoom={row.frame === null ? undefined : () => setLightboxIdentity(row.identity)}
                   />
                 ))}
               </div>
@@ -209,6 +218,32 @@ export function StillsPanel({
           </Tooltip>
         </div>
       </div>
+
+      <ImageLightbox
+        isOpen={lightboxRow !== null}
+        imageSrc={lightboxRow?.frame?.url ?? null}
+        imageAlt={lightboxRow ? fullName(lightboxRow) : ""}
+        title={
+          lightboxRow
+            ? `${fullName(lightboxRow)}${lightboxRow.diffRatio === null ? "" : ` (${formatRatio(lightboxRow.diffRatio)})`}`
+            : "Preview"
+        }
+        hasMultipleImages={zoomableRows.length > 1}
+        previousDisabled={lightboxIndex <= 0}
+        nextDisabled={lightboxIndex < 0 || lightboxIndex >= zoomableRows.length - 1}
+        navigationStatus={
+          lightboxIndex < 0 ? undefined : `${lightboxIndex + 1} / ${zoomableRows.length}`
+        }
+        onPrevious={() => {
+          if (lightboxIndex > 0) setLightboxIdentity(zoomableRows[lightboxIndex - 1]!.identity);
+        }}
+        onNext={() => {
+          if (lightboxIndex >= 0 && lightboxIndex + 1 < zoomableRows.length) {
+            setLightboxIdentity(zoomableRows[lightboxIndex + 1]!.identity);
+          }
+        }}
+        onClose={() => setLightboxIdentity(null)}
+      />
     </div>
   );
 }

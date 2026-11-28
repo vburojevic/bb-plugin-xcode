@@ -1,21 +1,21 @@
 /**
- * The composer banner.
+ * The simulator composer banner.
  *
- * `chrome: "bare"`, and the frame is **owned rather than requested**. The host
- * mounts plugin banners under a `display: contents` wrapper and the prompt
- * stack spaces itself with `margin-bottom: 8px`; a contents box generates no
- * box, so that margin is discarded and a `chrome: "card"` banner sits flush
- * against the card below. Owning the frame is what lets `.bbxs-stack-card` own
- * the 8px — and it is `-bottom`, never `-top`, because the native stack spaces
- * downward.
+ * Rendered via bb's host-owned `experimental_CollapsibleStackCard` inside a
+ * `chrome: "bare"` thread composer banner slot so it shares native spacing,
+ * collapse behavior, and dismiss error handling with bb's own stack cards.
  */
 import { useCallback, useEffect, useState } from "react";
-import { useBbContext, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_CollapsibleStackCard as CollapsibleStackCard,
+  useBbContext,
+  useBbNavigate,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
-import { Icon } from "@/components/ui/icon";
 import type { rpcContract } from "../../src/sim/wire";
 import { PANEL_PATH } from "./route";
-import { TONE_CLASS } from "./copy";
 
 interface Row {
   id: string;
@@ -32,9 +32,6 @@ export function ActivityBanner() {
   const navigate = useBbNavigate();
   const { threadId } = useBbContext();
   const [rows, setRows] = useState<Row[]>([]);
-  // Dismissal is optimistic: the row goes now, and the RPC is fired without
-  // awaiting. A banner that lingers while a round trip completes reads as a
-  // control that did not work.
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
 
   const refresh = useCallback(() => {
@@ -57,55 +54,56 @@ export function ActivityBanner() {
   return (
     <>
       {visible.map((row) => (
-        <div key={row.id} className={`bbxs-stack-card ${TONE_CLASS[row.tone]}`}>
-          <div className="flex items-center gap-2 px-3 py-2">
-            {row.tone === "dead" ? (
-              <Icon name="AlertTriangle" className="size-3.5 shrink-0" />
-            ) : (
-              <span className="bbxs-dot shrink-0" aria-hidden />
-            )}
-
-            <p className="min-w-0 flex-1 truncate text-sm">{row.sentence}</p>
-
+        <CollapsibleStackCard
+          key={row.id}
+          label="Xcode Simulators"
+          title={row.sentence}
+          icon={row.tone === "dead" ? "AlertTriangle" : "Smartphone"}
+          isActive={row.tone !== "dead"}
+          dismiss={
+            row.dismissible
+              ? {
+                  label: "Dismiss simulator banner",
+                  failureMessage: "Could not dismiss simulator banner.",
+                  onDismiss: async () => {
+                    if (threadId != null && row.lookId !== null && row.watermark !== null) {
+                      await rpc.call("bannerDismiss", {
+                        threadId,
+                        lookId: row.lookId,
+                        watermark: row.watermark,
+                      });
+                    }
+                    setHidden((current) => new Set(current).add(row.id));
+                  },
+                }
+              : undefined
+          }
+        >
+          <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-muted-foreground">
+            <p className="min-w-0 flex-1">{row.sentence}</p>
             {row.lookId !== null ? (
               <Button
-                variant="ghost"
+                variant="outline"
                 size="sm"
-                className="h-6 px-2 text-xs"
+                className="h-7 shrink-0 px-2.5 text-xs"
                 onClick={() =>
                   navigate.toPluginPanel(PANEL_PATH, { subPath: `stills/${row.lookId ?? ""}` })
                 }
               >
-                Open
+                Open in Stills
+              </Button>
+            ) : row.kind === "failure" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2.5 text-xs"
+                onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: "doctor" })}
+              >
+                Open Doctor
               </Button>
             ) : null}
-
-            {row.dismissible ? (
-              <button
-                type="button"
-                aria-label="Dismiss"
-                className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground"
-                onClick={() => {
-                  setHidden((current) => new Set(current).add(row.id));
-                  if (threadId != null && row.lookId !== null && row.watermark !== null) {
-                    void rpc
-                      .call("bannerDismiss", {
-                        threadId,
-                        lookId: row.lookId,
-                        watermark: row.watermark,
-                      })
-                      .catch(() => {
-                        // It is already gone from the screen; the watermark
-                        // catching up later is not worth telling anyone about.
-                      });
-                  }
-                }}
-              >
-                <Icon name="X" className="size-3" />
-              </button>
-            ) : null}
           </div>
-        </div>
+        </CollapsibleStackCard>
       ))}
     </>
   );

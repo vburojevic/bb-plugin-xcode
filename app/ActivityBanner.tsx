@@ -184,6 +184,7 @@ function RunDetailForRun({ threadId, run }: { threadId: string; run: RunDto }) {
       findings={data?.findings ?? []}
       failedTests={data?.failedTests ?? []}
       recordedSnapshots={data?.recordedSnapshots ?? 0}
+      fileHostId={data?.fileHostId ?? null}
     />
   );
 }

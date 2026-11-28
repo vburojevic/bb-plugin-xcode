@@ -111,6 +111,7 @@ const EMPTY: Snapshot = {
 let snapshot: Snapshot = EMPTY;
 const listeners = new Set<() => void>();
 let rpc: Rpc | null = null;
+let scopeHints: { threadId?: string | null; projectId?: string | null } = {};
 let inFlight = false;
 let queued = false;
 
@@ -220,7 +221,10 @@ function refresh(): void {
   Promise.allSettled([
     client.call("liveState", {}),
     client.call("devices"),
-    client.call("liveFrames", {}),
+    client.call("liveFrames", {
+      threadId: scopeHints.threadId ?? null,
+      projectId: scopeHints.projectId ?? null,
+    }),
   ])
     .then(([live, devices, frames]) => {
       const patch: Partial<Snapshot> = { isLoading: false, error: null };
@@ -251,6 +255,7 @@ function describe(error: unknown): string {
 export function resetLiveStore(): void {
   snapshot = EMPTY;
   rpc = null;
+  scopeHints = {};
   inFlight = false;
   queued = false;
   touches = null;
@@ -279,12 +284,15 @@ export function useLive(): LiveApi {
   const client = useRpc<typeof rpcContract>();
   const { threadId, projectId } = useBbContext();
   rpc = client;
+  if (threadId != null || projectId != null) {
+    scopeHints = { threadId, projectId };
+  }
 
   const value = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   useEffect(() => {
     refresh();
-  }, []);
+  }, [threadId, projectId]);
 
   useRealtime("simulator-changed", (payload: unknown) => {
     const kind = (payload as { kind?: string } | null)?.kind;
@@ -358,16 +366,17 @@ export function useLive(): LiveApi {
 
   const capture = useCallback(
     async (label?: string) => {
-      const result = (await client.call(
-        "liveCapture",
-        label === undefined ? {} : { label },
-      )) as { frame: CapturedFrame; summary: string };
+      const result = (await client.call("liveCapture", {
+        ...(label === undefined ? {} : { label }),
+        threadId,
+        projectId,
+      })) as { frame: CapturedFrame; summary: string };
       // The new tile appears where frames live, which is a better confirmation
       // than a toast that covers it.
       emit({ frames: [result.frame, ...snapshot.frames].slice(0, 12) });
       return { summary: result.summary };
     },
-    [client],
+    [client, projectId, threadId],
   );
 
   /**

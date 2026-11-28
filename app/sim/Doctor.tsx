@@ -7,7 +7,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { useRpc } from "@get-bb/plugin-sdk/app";
+import { useBbContext, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../src/sim/wire";
 import { formatBytes } from "../../src/sim/format.js";
 
@@ -31,6 +31,7 @@ const DOT: Record<ProbeState, string> = {
 
 export function Doctor() {
   const rpc = useRpc<typeof rpcContract>();
+  const { threadId, projectId } = useBbContext();
   const [doctor, setDoctor] = useState<Doctor | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -40,14 +41,18 @@ export function Doctor() {
       setIsRefreshing(refresh);
       setError(null);
       void rpc
-        .call("doctor", refresh ? { refresh: true } : {})
+        .call("doctor", {
+          ...(refresh ? { refresh: true } : {}),
+          threadId,
+          projectId,
+        })
         .then((next) => setDoctor(next as Doctor))
         .catch((err: unknown) => {
           setError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => setIsRefreshing(false));
     },
-    [rpc],
+    [rpc, threadId, projectId],
   );
 
   useEffect(() => load(false), [load]);

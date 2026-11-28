@@ -529,9 +529,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return shimInstalled ?? false;
   };
 
-  // Warm both caches off the handler path. Overview answers optimistically
+  // Warm caches off the handler path. Overview answers optimistically
   // until these land; the publish corrects any panel that asked too early.
   shimInstalledCached();
+  detach(async () => {
+    await resolveHostId().catch(() => null);
+  });
   detach(async () => {
     const available = await collector.isXcodeAvailable();
     if (disposed) return;
@@ -722,6 +725,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       publishSoon,
       detach: (work) => detach(work),
       showThreadActivity: () => current.showThreadActivity,
+      serverHostIdSync: () => serverHostId,
     }),
   );
 

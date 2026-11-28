@@ -58,6 +58,8 @@ export interface RpcDeps {
   detach(work: () => Promise<unknown>): void;
   /** Whether threads should show live build rows above the composer. */
   showThreadActivity(): boolean;
+  /** Cached primary host id for local `experimental_FileLink` targets. */
+  serverHostIdSync?: () => string | null;
 }
 
 export function createRpcHandlers(deps: RpcDeps) {
@@ -150,6 +152,7 @@ export function createRpcHandlers(deps: RpcDeps) {
       const run = store.getRun(id);
       return {
         run: run ? dto.toDto(run) : null,
+        fileHostId: run ? (run.hostId ?? deps.serverHostIdSync?.() ?? null) : null,
         findings: store.listFindings(id).map(findingDto),
         tests: store.listTests(id).map(testDto),
       };
@@ -246,6 +249,7 @@ export function createRpcHandlers(deps: RpcDeps) {
         recent: finished.filter((entry) => entry.id !== run?.id).map(dtoOf),
         lastSettled: lastSettled ? dtoOf(lastSettled) : null,
         scope: scopeDto,
+        fileHostId: run ? (run.hostId ?? deps.serverHostIdSync?.() ?? null) : null,
         findings:
           problems && run
             ? store
