@@ -4,7 +4,7 @@
 
 <p align="center">
 <a href="https://github.com/vburojevic/bb-plugin-xcode/releases/latest"><img src="https://img.shields.io/github/v/release/vburojevic/bb-plugin-xcode?style=flat-square&label=release&color=57606a" alt="Latest release"></a>
-<a href="https://getbb.app"><img src="https://img.shields.io/badge/bb-%E2%89%A5%200.49-57606a?style=flat-square" alt="Requires bb 0.49 or later"></a>
+<a href="https://getbb.app"><img src="https://img.shields.io/badge/bb-%E2%89%A5%200.50-57606a?style=flat-square" alt="Requires bb 0.50 or later"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-57606a?style=flat-square" alt="MIT license"></a>
 <a href="https://github.com/get-bb/marketplace"><img src="https://img.shields.io/badge/BB%20Community-marketplace-57606a?style=flat-square" alt="Listed in the BB Community marketplace"></a>
 </p>
@@ -51,14 +51,14 @@ Live rows above the composer while a thread's checkout builds, and a verdict car
 <tr>
 <td width="50%" valign="top">
 
-**Full-touch simulator streaming**<br>
-Hardware H.264, with tap, drag, flick, pinch, paste and keyboard. Momentum stays faithful even over a remote bb connection.
+**Full-touch simulator streaming and MP4 recording**<br>
+Hardware H.264 with tap, drag, flick, pinch, paste, keyboard, and native 60fps MP4 recording. Momentum stays faithful even over a remote bb connection.
 
 </td>
 <td width="50%" valign="top">
 
 **A device picker that knows your work**<br>
-Booted and recently built-against devices first, searchable, with the machine named.
+Booted and recently built-against devices first, searchable, with enrolled remote Macs and machine names shown inline.
 
 </td>
 </tr>
@@ -66,7 +66,7 @@ Booted and recently built-against devices first, searchable, with the machine na
 <td width="50%" valign="top">
 
 **Stills**<br>
-Every SwiftUI preview rendered and diffed against a baseline.
+Every SwiftUI preview rendered on local or remote Macs and diffed against a baseline with a pooled `odiff` worker.
 
 </td>
 <td width="50%" valign="top">
@@ -104,13 +104,14 @@ The activity follows the conversation. When a thread's checkout is building, the
 
 <img src="docs/screenshots/live-picker.png" width="100%" alt="The live simulator with the device picker open">
 
-A booted simulator, streamed over hardware H.264 and fully interactive: tap, drag, flick, long-press, trackpad pinch, <kbd>⌘</kbd> <kbd>V</kbd> paste and the keyboard. Input ships as timestamped batches and is replayed at the finger's own pace, so a flick keeps its momentum even over a remote bb connection.
+A booted simulator, streamed over hardware H.264 and fully interactive: tap, drag, flick, long-press, trackpad pinch, <kbd>⌘</kbd> <kbd>V</kbd> paste and the keyboard. Input ships as timestamped batches and is replayed at the finger's own pace, so a flick keeps its momentum even over a remote bb connection. Hit **Record** in the control bar (or run `bb xcode sim record start` / `stop`) to capture a native 60fps MP4 clip directly from the simulator.
 
 The device picker shelves what matters:
 
 - **Booted** first, with a live dot and an *on screen* marker.
 - **Recent** next: last booted *or* last targeted by one of your tracked builds, evidence Xcode's own picker does not have.
 - Everything else, grouped by runtime and searchable the moment the herd grows.
+- **Enrolled remote Macs**, showing each remote Mac's available simulators so you can boot or capture frames over `bb.host`.
 
 It also names the machine the simulators live on. Hover a row for the UDID your next `-destination` wants.
 
@@ -193,7 +194,7 @@ bb xcode run --wait -- xcodebuild -scheme App test
 bb xcode wait <run-id> [--timeout 600]
 
 # The simulator half has its own verbs:
-bb xcode sim            # doctor, status, devices, live, shot, drive,
+bb xcode sim            # doctor, status, devices, live, shot, drive, record,
                         # stills, look, history, baseline, diff, purge…
 ```
 
@@ -203,7 +204,7 @@ These commands require a bb thread with a resolvable checkout, must be run from 
 
 `run` detaches on purpose: a build's lifetime belongs to the build, not to the command that asked for it. `--wait` and `wait` only change who is *watching*. If the request disconnects or the wait times out, the build carries on and `bb xcode status` still finds it. Both exit non-zero on a failed build, so they compose with `&&`.
 
-**Threads on another Mac.** When a thread's checkout lives on an enrolled Mac rather than on the machine running bb, `xcode_build`, `bb xcode run`, `wait` and `stop` run the build *on that Mac*, through the plugin's `bb.host` worker, which bb's daemon already runs there. The Mac needs Xcode and nothing else. The checkout boundary is checked on that Mac's disk, the confirmation sheet names the Mac, and the run shows up in the live row, `xcode_status` and `bb xcode show` with the machine's name. The build survives a plugin reload or the worker's idle stop: the worker keeps a record of each build in its data dir on that Mac and re-adopts it by pid and start time. A dropped connection does not lose it either: the run is recorded before the Mac is asked to start it, and a Mac that is asleep or offline is asked again, with backoff, until it answers, even after a night with the lid closed. The Simulators tabs still drive the simulators of the machine running bb.
+**Threads on another Mac.** When a thread's checkout lives on an enrolled Mac rather than on the machine running bb, `xcode_build`, `bb xcode run`, `wait` and `stop` run the build *on that Mac*, through the plugin's `bb.host` worker, which bb's daemon already runs there. The Mac needs Xcode and nothing else. The checkout boundary is checked on that Mac's disk, the confirmation sheet names the Mac, and the run shows up in the live row, `xcode_status` and `bb xcode show` with the machine's name. The build survives a plugin reload or the worker's idle stop: the worker keeps a record of each build in its data dir on that Mac and re-adopts it by pid and start time. A dropped connection does not lose it either: the run is recorded before the Mac is asked to start it, and a Mac that is asleep or offline is asked again, with backoff, until it answers, even after a night with the lid closed. Simulator listing, boot, shutdown, frame capture (`bb xcode sim shot --host <mac>` or clicking a remote device in the picker), and Stills also work on enrolled remote Macs through the same `bb.host` worker; continuous live H.264 streaming, interactive driving/HID gestures, and native MP4 recording remain local to the machine running bb.
 
 **Builds on another Mac that the plugin did not start.** Builds from Xcode.app, a terminal, or Xcode's own agent tools (`BuildProject`, `RunSomeTests`, `RunProject`, which build inside Xcode.app) are *watched* on that Mac. The same probe and DerivedData sweep that run on the machine running bb run there, through the same worker. The worker reads its own `ps`, `lsof`, log stores and result bundles. Its builds show in the thread's live row, with phase, compiler count and current file, and on the plugin page, named by machine. An Xcode.app build is matched to its thread through its DerivedData root's `info.plist`, which records the workspace it builds. Nothing else about the build names the checkout. Xcode's build service shows up in `ps` only while it has compilers under it, and a test run spends minutes with none, because its runner lives in the simulator. So the action itself is read from DerivedData too. A test action creates its `Logs/Test/Test-<scheme>-<start>.xcresult` when it begins and finalizes it when it ends, and a build holds `build.db-journal` open while it runs. One RunAllTests is therefore one run, on the thread from its first seconds, with its verdict read from that bundle. A bundle or journal counts for a build service only if it began after that service's Xcode.app started, or after the service itself when its Xcode.app cannot be told (two open, the service under launchd). Nothing in the DerivedData root a terminal `xcodebuild` is building in counts either. With two Xcodes open, each with its own build service, a service is given only the actions its own compilers were seen working on, and keeps each one through quiet stretches (tests running in the simulator) until it ends. An action no compiler has shown yet, such as one still planning, goes unseen rather than one session's crash leftovers showing as the other's build. A run that cannot be seen while its service is still alive is never called cancelled or ended on that account. It waits for its bundle, goes back to running when it is seen again, and takes its end time from the bundle. With a single, identifiable Xcode, a test whose bundle was created up to a minute before its service started still counts, as long as it began after that Xcode.app opened. A Mac is watched while a thread whose checkout is on it is active, or was active in the last 30 minutes, and for as long as a build seen there is still open. The **Always watch builds on these Macs** setting adds Macs to that set. A watched build can be followed but not stopped from bb: `bb xcode stop` says to stop it on that Mac.
 
@@ -224,7 +225,7 @@ These commands require a bb thread with a resolvable checkout, must be run from 
 
 **The four simulator tools are off by default** and gated behind the `allowAgentCapture` setting. Captured frames go to your model provider, and that is a decision the plugin refuses to make for you. Flipping it off revokes already-registered tools on their next call.
 
-Stream evidence is generation-scoped and correlated with `simulator_capture` in the tool's text; it never replaces or rewrites the full-resolution durable JPEG. `sourceFps` remains approximate because the current v1 AVCC stream has no source timestamps and supplies a synthetic cadence. `excessLatencyMs` is also approximate: it is viewer backlog above that viewer's best observed clock offset, never absolute end-to-end latency.
+Stream evidence is generation-scoped and correlated with `simulator_capture` in the tool's text; it never replaces or rewrites the full-resolution durable JPEG. `sourceFps` reflects capture-host arrival timestamps from the plugin's v2 AVCC envelope (`sim-host-stream.mjs`) when present, falling back to a synthetic cadence on v1 streams. `excessLatencyMs` is approximate: it is viewer backlog above that viewer's best observed clock offset, never absolute end-to-end latency.
 
 `xcode_build` exists because the alternative is worse. Telling a model to start a detached build and then check on it is telling it to write a poll loop, and `src/engine.ts` then has to recognize those loops (`WATCHER_RE`) and refuse to believe their exit codes, because `until ! bb xcode status; do sleep 5; done` exits 0 whether the build passed or failed. One blocking call removes the entire problem.
 
@@ -307,7 +308,7 @@ The simulator capture host binds only to an ephemeral `127.0.0.1` port. The plug
 - **Another Mac is watched only while there is a reason to.** A Mac is watched while a thread whose checkout is on it is active or was in the last 30 minutes, while it is listed in **Always watch builds on these Macs**, or while a build seen there is still open. A build there outside those windows is picked up from its log store the next time that Mac is watched, so it appears in history but was never live. The machine running bb has to know its own host id (bb 0.49 provides it). Without that, no other Mac is watched.
 - **The shim and extra DerivedData roots are this machine's only.** `bb xcode shim install` installs on the machine running bb, and the **Extra DerivedData roots** setting names paths there. On another Mac, a terminal `xcodebuild` without `-resultBundlePath` therefore gets its verdict only from the thread's command exit. Xcode writes no Build log entry for it, the same gap the shim fills locally. Xcode.app builds do get log entries, and test runs leave bundles in `Logs/Test`, so both get verdicts on any Mac.
 - **A build on another Mac is followed through its process table, not a result stream.** An Xcode.app build there shows its phase, compiler count and current file, as one on this machine does. It has no per-section progress and no live error count: only `xcode_build` and `bb xcode run` builds have a result stream, and that is true here too.
-- **Simulators and Stills drive the machine running bb.** Stills refuses a thread whose checkout is on another Mac and says so.
+- **Continuous live streaming, interactive driving, and MP4 recording drive the machine running bb.** Enrolled remote Macs support device listing, boot, shutdown, frame capture, and Stills over `bb.host`, while continuous H.264 live video, HID gestures, and native MP4 recording remain local to the machine running bb.
 - **Removing the plugin does not stop builds on other Macs.** bb gives a plugin no uninstall hook, so a build in flight finishes on its own, and the plugin's data dir on that Mac stays behind, as bb leaves every plugin's host data.
 - **Xcode.app (IDE) builds are not fully validated.** Everything here was verified against `xcodebuild`. IDE attribution is designed to flow from the child compilers' arguments to the DerivedData root, then from the root's `info.plist` to the workspace and the thread. That path is tested against real Xcode 26 DerivedData layouts, on this machine and on another Mac, but was not exercised against a live Xcode.app session. The `SWBBuildService` rename above was the concrete reason IDE builds could not work at all on Xcode 26. That is fixed and unit-tested, and each new build the service picks up now gets its own run. Neither is confirmed against a real IDE build yet.
 - Builds shorter than the scan interval are missed by the probe, then picked up by the manifest sweep. They appear in history but never in the live strip.
@@ -321,7 +322,9 @@ The simulator capture host binds only to an ephemeral `127.0.0.1` port. The plug
 npm install
 npm test          # unit tests over the pure parsing/reconciliation logic
 npm run typecheck # includes test/, so fixtures cannot drift from the types
-npm run check     # both, as CI runs them
+npm run check     # lint, typecheck and test, as CI runs them
+npm run build     # bb plugin build
+npm run types:check
 bb plugin dev     # rebuild + reload on save
 ```
 
@@ -340,7 +343,8 @@ Architecture (v2): **one run, one identity, monotonic enrichment.** A run is bor
 | `src/wrapped.ts` | Launching a build we can speak for |
 | `src/launcher.ts` | Which machine a thread's build runs on |
 | `src/remote.ts` | Run rows for builds on other Macs, fed by the host worker |
-| `host.ts`, `src/host/` | The `bb.host` worker: validate, spawn, watch, stop and summarize builds on its Mac, and report the builds it did not start |
+| `host.ts`, `src/host/` | The `bb.host` worker: validate, spawn, watch, stop and summarize builds on its Mac, watch untracked builds, and run remote simulator/Stills actions |
+| `src/sim/recording.ts`, `src/sim/remote-sim.ts` | Native 60fps MP4 simulator recording (bounded, local-auth download) and remote Mac simulator/Stills dispatch over `bb.host` |
 | `src/cli.ts`, `src/tools.ts` | The two agent-facing surfaces |
 | `src/rpc.ts`, `src/dto.ts` | The two frontend-facing ones |
 | `src/scope-sync.ts`, `src/thread-sync.ts` | Talking to bb about threads |

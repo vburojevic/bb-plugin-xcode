@@ -115,6 +115,7 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
 }));
 
 import { RunDetailPanel } from "../app/RunDetailPanel";
+import { Trends } from "../app/Trends";
 import { isSafeLineNumber, isSafePosixHostPath } from "../app/format";
 import { ActivityBanner as SimulatorBanner } from "../app/sim/ActivityBanner";
 import { DiffTile } from "../app/sim/DiffTile";
@@ -767,5 +768,39 @@ describe("XcodeThreadRowBadge", () => {
     });
     await new Promise((r) => setTimeout(r, 10));
     expect(screen.getByTestId("keys").textContent).toBe("");
+  });
+});
+
+describe("Trends chart theme fallbacks", () => {
+  it("falls back from optional --chart-* variables to live host semantic tokens", async () => {
+    rpcCallMock.mockResolvedValueOnce({
+      durations: [
+        { at: 1_700_000_000_000, durationMs: 12_000, status: "passed", scheme: "App", kind: "build" },
+        { at: 1_700_086_400_000, durationMs: 24_000, status: "failed", scheme: "App", kind: "test" },
+      ],
+      daily: [
+        { day: "2026-11-18", total: 2, passed: 1, failed: 1, avgDurationMs: 18_000 },
+      ],
+      flakyTests: [],
+    });
+
+    const { container } = render(<Trends projectId={null} />);
+    await waitFor(() => {
+      expect(screen.getByText("Build duration")).toBeTruthy();
+    });
+
+    const durationStroke = container.querySelector('path[fill="none"]');
+    expect(durationStroke?.getAttribute("stroke")).toContain("var(--primary)");
+
+    const gradientStops = Array.from(container.querySelectorAll("linearGradient stop"));
+    expect(gradientStops.length).toBeGreaterThan(0);
+    for (const stop of gradientStops) {
+      expect(stop.getAttribute("stop-color")).toContain("var(--primary)");
+    }
+
+    const barPaths = Array.from(container.querySelectorAll("svg[aria-label*='stacked bar'] path"));
+    const fills = barPaths.map((el) => el.getAttribute("fill") ?? "");
+    expect(fills.some((f) => f.includes("var(--success"))).toBe(true);
+    expect(fills.some((f) => f.includes("var(--destructive)"))).toBe(true);
   });
 });

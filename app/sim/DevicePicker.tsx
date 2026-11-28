@@ -114,7 +114,11 @@ export function DevicePicker({
           variant="ghost"
           size="sm"
           aria-label={`Choose a simulator${label == null ? "" : `, currently ${label}`}`}
-          className="min-w-0 gap-1 pointer-coarse:h-9"
+          className={
+            label == null
+              ? "min-w-0 w-7 px-0 gap-1 pointer-coarse:h-9 pointer-coarse:w-8"
+              : "min-w-0 gap-1 pointer-coarse:h-9"
+          }
         >
           {label == null ? null : <span className="truncate">{label}</span>}
           <Icon name="ChevronDown" className="size-3.5 shrink-0" />
