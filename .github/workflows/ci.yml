@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: ["main"]
   pull_request:
+
+permissions:
+  contents: read
 
 # A push that lands while an older run of the same ref is still going makes
 # that run's verdict irrelevant; cancel it rather than pay for both.
@@ -17,12 +20,18 @@ jobs:
     # with every `ps`/`xcrun`/`xcresulttool` call injected as fixture text. It
     # must stay that way, and a Linux runner is what proves it still is.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
+      - run: npm run lint
       - run: npm run typecheck
       - run: npm test

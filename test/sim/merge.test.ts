@@ -59,7 +59,9 @@ describe("the two halves share one plugin", () => {
       "bundleRetentionDays",
       "bundleBudgetGb",
       "scanProjects",
+      "showThreadActivity",
       "extraRoots",
+      "watchMachines",
     ]);
     for (const key of Object.keys(SIMULATOR_SETTINGS)) {
       expect(tracker.has(key), key).toBe(false);

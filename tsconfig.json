@@ -30,7 +30,6 @@
     "types",
     "components",
     "lib",
-    "hooks",
     "src",
     "app",
     "test"

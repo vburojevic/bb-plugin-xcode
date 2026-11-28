@@ -1,435 +1,172 @@
-import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
-import {
-  AiContentGenerator01Icon,
-  Alert02Icon,
-  AlertCircleIcon,
-  Archive03Icon,
-  ArrowDown01Icon,
-  ArrowDown02Icon,
-  ArrowDownDoubleIcon,
-  ArrowLeft01Icon,
-  ArrowMoveDownLeftIcon,
-  ArrowMoveDownRightIcon,
-  ArrowRight01Icon,
-  ArrowRight02Icon,
-  ArrowReloadHorizontalIcon,
-  ArrowUp01Icon,
-  ArrowUp02Icon,
-  ArrowUpDoubleIcon,
-  ArrowUpDownIcon,
-  ArrowTurnBackwardIcon,
-  ArrowTurnForwardIcon,
-  ArrowUpRight01Icon,
-  AttachmentIcon,
-  AudioWaveIcon,
-  BrowserIcon,
-  BubbleChatAddIcon,
-  BubbleChatIcon,
-  BubbleChatQuestionIcon,
-  Calendar03Icon,
-  CalendarCheckOut02Icon,
-  CalendarSyncIcon,
-  Cancel01Icon,
-  CancelCircleIcon,
-  ChatFeedback01Icon,
-  Bug01Icon,
-  ChartColumnIcon,
-  CheckListIcon,
-  CheckmarkCircle02Icon,
-  CircleArrowShrink01Icon,
-  CircleIcon,
-  Clock01Icon,
-  CloudIcon,
-  CollapseIcon,
-  Book02Icon,
-  BrainIcon,
-  ComputerTerminal01Icon,
-  Copy01Icon,
-  DashedLine02Icon,
-  DashedLineCircleIcon,
-  DateTimeIcon,
-  Delete02Icon,
-  Download01Icon,
-  DiscordIcon,
-  GithubIcon,
-  DragDropHorizontalIcon,
-  DragDropVerticalIcon,
-  Edit02Icon,
-  Edit04Icon,
-  ElectricPlugsIcon,
-  ExpandIcon,
-  ViewIcon,
-  ViewOffIcon,
-  File01Icon,
-  FileAttachmentIcon,
-  FileEmpty02Icon,
-  FileQuestionMarkIcon,
-  FileXIcon,
-  Folder02Icon,
-  FolderAddIcon,
-  FolderGitTwoIcon,
-  FolderIcon,
-  FolderRemoveIcon,
-  GitBranchIcon,
-  GitForkIcon,
-  GitMergeIcon,
-  GitPullRequestArrow,
-  GitPullRequestClosedIcon,
-  GitPullRequestDraftIcon,
-  GitPullRequestIcon,
-  GridViewIcon,
-  HelpCircleIcon,
-  InformationCircleIcon,
-  InternetIcon,
-  LaptopIcon,
-  Layers01Icon,
-  ListViewIcon,
-  LockIcon,
-  Loading03Icon,
-  LayoutThreeRowIcon,
-  LayoutTwoColumnIcon,
-  LayoutTwoRowIcon,
-  LinkSquare02Icon,
-  Mail02Icon,
-  MailOpen01Icon,
-  MinusSignCircleIcon,
-  Menu02Icon,
-  MessageAdd02Icon,
-  MessageQuestionIcon,
-  Mic02Icon,
-  MoreHorizontalIcon,
-  PackageReceiveIcon,
-  PauseIcon,
-  PinIcon,
-  PinOffIcon,
-  PlayIcon,
-  PlusMinusSquare01Icon,
-  PlusSignIcon,
-  PuzzleIcon,
-  Refresh01Icon,
-  RepeatIcon,
-  Search01Icon,
-  SentIcon,
-  Settings01Icon,
-  SidebarBottomIcon,
-  SidebarLeftIcon,
-  SidebarRightIcon,
-  SlidersHorizontalIcon,
-  SmartPhone01Icon,
-  SmartWatch01Icon,
-  Tablet01Icon,
-  Tv01Icon,
-  AppleVisionProIcon,
-  Sorting01Icon,
-  SourceCodeIcon,
-  SquareIcon,
-  StarIcon,
-  Target02Icon,
-  TestTube01Icon,
-  TextWrapIcon,
-  Tick02Icon,
-  TimeScheduleIcon,
-  ToolboxIcon,
-  Unarchive03Icon,
-  UserAdd01Icon,
-  UserIcon,
-  WorkflowCircle03Icon,
-  ZapIcon,
-  ZoomInAreaIcon,
-  ZoomOutAreaIcon,
-} from "@hugeicons/core-free-icons";
+import { experimental_Icon as HostIcon } from "@get-bb/plugin-sdk/app";
 import { cn } from "../../lib/utils";
 
-// The free hugeicons set ships no artist-palette glyph (its `Palette` export
-// is a pen nib), so this inlines the stroke-rounded palette artwork in the
-// same element format the set uses.
-const PaletteStrokeRoundedIcon: IconSvgElement = [
-  [
-    "path",
-    {
-      d: "M21.8205 10.4127C22.062 11.8519 22.1827 12.5715 21.2423 13.9326C21.1459 14.0722 20.8966 14.3713 20.777 14.4911C19.6103 15.6586 18.4308 15.6586 16.0716 15.6586H14.1392C13.5085 15.6586 13.1931 15.6586 12.9639 15.7142C11.9586 15.9581 11.3031 16.9391 11.453 17.9755C11.4872 18.2118 11.6043 18.5085 11.8386 19.102C11.9345 19.3449 11.9824 19.4664 12.0136 19.7304C12.1292 20.7084 11.0869 21.9508 10.1158 21.9926C9.85358 22.0039 9.83681 22.0002 9.80326 21.9926C7.66174 21.51 5.66204 20.3123 4.18389 18.4421C0.736789 14.0808 1.43146 7.71364 5.73548 4.22064C10.0395 0.727643 16.323 1.43156 19.7701 5.79289C20.868 7.1819 21.5457 8.77438 21.8205 10.4127Z",
-      fill: "none",
-      fillRule: "evenodd",
-      clipRule: "evenodd",
-      stroke: "currentColor",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "0",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M7.36719 7.74976H7.24219M7.49219 7.74976C7.49219 7.88783 7.38026 7.99976 7.24219 7.99976C7.10412 7.99976 6.99219 7.88783 6.99219 7.74976C6.99219 7.61169 7.10412 7.49976 7.24219 7.49976C7.38026 7.49976 7.49219 7.61169 7.49219 7.74976Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "1",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M7.36719 15.7498H7.24219M7.49219 15.7498C7.49219 15.8878 7.38026 15.9998 7.24219 15.9998C7.10412 15.9998 6.99219 15.8878 6.99219 15.7498C6.99219 15.6117 7.10412 15.4998 7.24219 15.4998C7.38026 15.4998 7.49219 15.6117 7.49219 15.7498Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "2",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M11.8672 5.74976H11.7422M11.9922 5.74976C11.9922 5.88783 11.8803 5.99976 11.7422 5.99976C11.6041 5.99976 11.4922 5.88783 11.4922 5.74976C11.4922 5.61169 11.6041 5.49976 11.7422 5.49976C11.8803 5.49976 11.9922 5.61169 11.9922 5.74976Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "3",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M16.3672 7.74976H16.2422M16.4922 7.74976C16.4922 7.88783 16.3803 7.99976 16.2422 7.99976C16.1041 7.99976 15.9922 7.88783 15.9922 7.74976C15.9922 7.61169 16.1041 7.49976 16.2422 7.49976C16.3803 7.49976 16.4922 7.61169 16.4922 7.74976Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "4",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M18.3672 11.7498H18.2422M18.4922 11.7498C18.4922 11.8878 18.3803 11.9998 18.2422 11.9998C18.1041 11.9998 17.9922 11.8878 17.9922 11.7498C17.9922 11.6117 18.1041 11.4998 18.2422 11.4998C18.3803 11.4998 18.4922 11.6117 18.4922 11.7498Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "5",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M5.86719 11.7498H5.74219M5.99219 11.7498C5.99219 11.8878 5.88026 11.9998 5.74219 11.9998C5.60412 11.9998 5.49219 11.8878 5.49219 11.7498C5.49219 11.6117 5.60412 11.4998 5.74219 11.4998C5.88026 11.4998 5.99219 11.6117 5.99219 11.7498Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "6",
-    },
-  ],
-];
+type LocalSvgElement =
+  | readonly ["path", { d: string; stroke?: string; strokeLinecap?: "round" | "butt" | "square"; strokeLinejoin?: "round" | "miter" | "bevel"; strokeWidth?: string }]
+  | readonly ["circle", { cx: string; cy: string; r: string; stroke?: string; strokeWidth?: string }];
 
-// Custom "new section" glyph: the set's ListView rows with the middle and
-// bottom rows shortened so the plus owns the lower-right quadrant, matching
-// FolderAdd's non-overlapping plus placement (same plus geometry). Hugeicons
-// has no list-with-plus variant that keeps the ListView row shape, so this
-// inlines the artwork in the same element format the set uses.
-const SectionAddStrokeRoundedIcon: IconSvgElement = [
-  [
-    "path",
-    {
-      d: "M2 3.4C2 2.24173 2.24173 2 3.4 2H20.6C21.7583 2 22 2.24173 22 3.4V4.6C22 5.75827 21.7583 6 20.6 6H3.4C2.24173 6 2 5.75827 2 4.6V3.4Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeWidth: "1.5",
-      key: "0",
-    },
+/**
+ * The handful of glyphs bb 0.50's host icon registry does not ship (device
+ * family glyphs plus two status circles and the recording icon). Every other
+ * icon delegates to the host-shimmed `experimental_Icon` so the plugin bundles
+ * zero icon-pack dependency.
+ */
+const LOCAL_ICONS = {
+  CircleDashed: [
+    [
+      "path",
+      {
+        d: "M14 2.20004C13.3538 2.06886 12.6849 2 12 2C11.3151 2 10.6462 2.06886 10 2.20004M21.8 10C21.9311 10.6462 22 11.3151 22 12C22 12.6849 21.9311 13.3538 21.8 14M14 21.8C13.3538 21.9311 12.6849 22 12 22C11.3151 22 10.6462 21.9311 10 21.8M2.20004 14C2.06886 13.3538 2 12.6849 2 12C2 11.3151 2.06886 10.6462 2.20004 10M17.5 3.64702C18.6332 4.39469 19.6053 5.36678 20.353 6.5M20.353 17.5C19.6053 18.6332 18.6332 19.6053 17.5 20.353M6.5 20.353C5.36678 19.6053 4.39469 18.6332 3.64702 17.5M3.64702 6.5C4.39469 5.36678 5.36678 4.39469 6.5 3.64702",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
   ],
-  [
-    "path",
-    {
-      d: "M2 11.4C2 10.2417 2.24173 10 3.4 10H10.6C11.7583 10 12 10.2417 12 11.4V12.6C12 13.7583 11.7583 14 10.6 14H3.4C2.24173 14 2 13.7583 2 12.6V11.4Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeWidth: "1.5",
-      key: "1",
-    },
+  CircleMinus: [
+    ["path", { d: "M16 12H8", stroke: "currentColor", strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: "1.5" }],
+    ["circle", { cx: "12", cy: "12", r: "10", stroke: "currentColor", strokeWidth: "1.5" }],
   ],
-  [
-    "path",
-    {
-      d: "M2 19.4C2 18.2417 2.24173 18 3.4 18H10.6C11.7583 18 12 18.2417 12 19.4V20.6C12 21.7583 11.7583 22 10.6 22H3.4C2.24173 22 2 21.7583 2 20.6V19.4Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeWidth: "1.5",
-      key: "2",
-    },
+  SmartWatch: [
+    ["circle", { cx: "12", cy: "12", r: "6", stroke: "currentColor", strokeWidth: "1.5" }],
+    [
+      "path",
+      {
+        d: "M8 7.5C8 7.5 8.89734 5.92822 9.06196 4.01957C9.13851 3.13198 9.17678 2.68819 9.42636 2.43221C9.67594 2.17623 9.97701 2.14256 10.5792 2.07523C10.9774 2.03069 11.451 2 12 2C12.549 2 13.0226 2.03069 13.4208 2.07523C14.023 2.14256 14.3241 2.17623 14.5736 2.43221C14.8232 2.68819 14.8615 3.13198 14.938 4.01957C15.1027 5.92822 16 7.5 16 7.5",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+    [
+      "path",
+      {
+        d: "M16 16.5C16 16.5 15.1027 18.0718 14.938 19.9804C14.8615 20.868 14.8232 21.3118 14.5736 21.5678C14.3241 21.8238 14.023 21.8574 13.4208 21.9248C13.0226 21.9693 12.549 22 12 22C11.451 22 10.9774 21.9693 10.5792 21.9248C9.97701 21.8574 9.67594 21.8238 9.42636 21.5678C9.17678 21.3118 9.13851 20.868 9.06196 19.9804C8.89734 18.0718 8 16.5 8 16.5",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
   ],
-  [
-    "path",
-    {
-      d: "M18 13V21M22 17H14",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeWidth: "1.5",
-      key: "3",
-    },
+  Tablet: [
+    [
+      "path",
+      {
+        d: "M14.5 2H9.5C6.67157 2 5.25736 2 4.37868 2.87868C3.5 3.75736 3.5 5.17157 3.5 8V16C3.5 18.8284 3.5 20.2426 4.37868 21.1213C5.25736 22 6.67157 22 9.5 22H14.5C17.3284 22 18.7426 22 19.6213 21.1213C20.5 20.2426 20.5 18.8284 20.5 16V8C20.5 5.17157 20.5 3.75736 19.6213 2.87868C18.7426 2 17.3284 2 14.5 2Z",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+    [
+      "path",
+      {
+        d: "M12.125 19H12M12.25 19C12.25 19.1381 12.1381 19.25 12 19.25C11.8619 19.25 11.75 19.1381 11.75 19C11.75 18.8619 11.8619 18.75 12 18.75C12.1381 18.75 12.25 18.8619 12.25 19Z",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
   ],
-];
+  Tv: [
+    [
+      "path",
+      {
+        d: "M2 14C2 10.2288 2 8.34315 3.17157 7.17157C4.34315 6 6.22876 6 10 6H14C17.7712 6 19.6569 6 20.8284 7.17157C22 8.34315 22 10.2288 22 14C22 17.7712 22 19.6569 20.8284 20.8284C19.6569 22 17.7712 22 14 22H10C6.22876 22 4.34315 22 3.17157 20.8284C2 19.6569 2 17.7712 2 14Z",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+    ["path", { d: "M9 3L12 6L16 2", stroke: "currentColor", strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: "1.5" }],
+  ],
+  VisionPro: [
+    [
+      "path",
+      {
+        d: "M6.5 17.5C4 17.5 1.99974 16 2 12.5C2.00029 8.5 5.00001 6.5 12 6.5C19 6.5 21.9997 8.5 22 12.5C22.0003 16 20 17.5 17.5 17.5C15 17.5 13.5 15 12 15C10.5 15 9 17.5 6.5 17.5Z",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+  ],
+  Video: [
+    [
+      "path",
+      {
+        d: "M2 11C2 7.70017 2 6.05025 3.02513 5.02513C4.05025 4 5.70017 4 9 4H10C13.2998 4 14.9497 4 15.9749 5.02513C17 6.05025 17 7.70017 17 11V13C17 16.2998 17 17.9497 15.9749 18.9749C14.9497 20 13.2998 20 10 20H9C5.70017 20 4.05025 20 3.02513 18.9749C2 17.9497 2 16.2998 2 13V11Z",
+        stroke: "currentColor",
+        strokeWidth: "1.5",
+      },
+    ],
+    [
+      "path",
+      {
+        d: "M17 8.90585L17.1259 8.80196C19.2417 7.05623 20.2996 6.18336 21.1498 6.60482C22 7.02628 22 8.42355 22 11.2181V12.7819C22 15.5765 22 16.9737 21.1498 17.3952C20.2996 17.8166 19.2417 16.9438 17.1259 15.198L17 15.0941",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+    ["circle", { cx: "11.5", cy: "9.5", r: "1.5", stroke: "currentColor", strokeWidth: "1.5" }],
+  ],
+} as const satisfies Record<string, readonly LocalSvgElement[]>;
 
-const ICON_MAP = {
-  AiContentGenerator01: AiContentGenerator01Icon,
-  AlertCircle: AlertCircleIcon,
-  AlertTriangle: Alert02Icon,
-  AlignLeft: Menu02Icon,
-  AppWindow: BrowserIcon,
-  Archive: Archive03Icon,
-  ArchiveRestore: Unarchive03Icon,
-  ArrowDown: ArrowDown02Icon,
-  ArrowRight: ArrowRight02Icon,
-  ArrowReloadHorizontal: ArrowReloadHorizontalIcon,
-  ArrowUp: ArrowUp02Icon,
-  ArrowUpDown: ArrowUpDownIcon,
-  ArrowTurnBackward: ArrowTurnBackwardIcon,
-  ArrowTurnForward: ArrowTurnForwardIcon,
-  ArrowUpRight: ArrowUpRight01Icon,
-  AudioLines: AudioWaveIcon,
-  Beaker: TestTube01Icon,
-  BubbleChatQuestion: BubbleChatQuestionIcon,
-  Browser: BrowserIcon,
-  Brain: BrainIcon,
-  Bug: Bug01Icon,
-  Calendar: Calendar03Icon,
-  CalendarCheckOut02: CalendarCheckOut02Icon,
-  CalendarSync: CalendarSyncIcon,
-  ChatFeedback: ChatFeedback01Icon,
-  ChartColumn: ChartColumnIcon,
-  Check: Tick02Icon,
-  ChevronDown: ArrowDown01Icon,
-  ChevronLeft: ArrowLeft01Icon,
-  ChevronRight: ArrowRight01Icon,
-  ChevronUp: ArrowUp01Icon,
-  ChevronsDown: ArrowDownDoubleIcon,
-  ChevronsUp: ArrowUpDoubleIcon,
-  Circle: CircleIcon,
-  CircleArrowShrink: CircleArrowShrink01Icon,
-  CircleCheck: CheckmarkCircle02Icon,
-  CircleDashed: DashedLineCircleIcon,
-  CircleMinus: MinusSignCircleIcon,
-  CircleQuestion: HelpCircleIcon,
-  CircleX: CancelCircleIcon,
-  Clock: Clock01Icon,
-  Code: SourceCodeIcon,
-  ComputerTerminal01: ComputerTerminal01Icon,
-  Columns2: LayoutTwoColumnIcon,
-  Container: CloudIcon,
-  Copy: Copy01Icon,
-  CornerDownLeft: ArrowMoveDownLeftIcon,
-  CornerDownRight: ArrowMoveDownRightIcon,
-  Discord: DiscordIcon,
-  DateTime: DateTimeIcon,
-  Github: GithubIcon,
-  DragDropHorizontal: DragDropHorizontalIcon,
-  DragDropVertical: DragDropVerticalIcon,
-  Download: Download01Icon,
-  Edit: Edit02Icon,
-  EditFile: Edit04Icon,
-  ElectricPlugs: ElectricPlugsIcon,
-  Eye: ViewIcon,
-  EyeOff: ViewOffIcon,
-  Explore: Book02Icon,
-  ExternalLink: LinkSquare02Icon,
-  FileDiff: PlusMinusSquare01Icon,
-  File: FileEmpty02Icon,
-  FileAttachment: FileAttachmentIcon,
-  FileQuestion: FileQuestionMarkIcon,
-  FileText: File01Icon,
-  FileX2: FileXIcon,
-  Folder: FolderIcon,
-  FolderGit: FolderGitTwoIcon,
-  FolderOpen: Folder02Icon,
-  FolderMinus: FolderRemoveIcon,
-  FolderPlus: FolderAddIcon,
-  Fork: GitForkIcon,
-  GitBranch: GitBranchIcon,
-  GitMerge: GitMergeIcon,
-  GitPullRequest: GitPullRequestIcon,
-  GitPullRequestArrow: GitPullRequestArrow,
-  GitPullRequestClosed: GitPullRequestClosedIcon,
-  GitPullRequestDraft: GitPullRequestDraftIcon,
-  Globe: InternetIcon,
-  GridView: GridViewIcon,
-  Info: InformationCircleIcon,
-  Laptop: LaptopIcon,
-  Layers: Layers01Icon,
-  ListView: ListViewIcon,
-  SectionAdd: SectionAddStrokeRoundedIcon,
-  ListTodo: CheckListIcon,
-  Loading: Loading03Icon,
-  Lock: LockIcon,
-  Mail: Mail02Icon,
-  MailOpen: MailOpen01Icon,
-  Maximize2: ExpandIcon,
-  MessageQuestion: MessageQuestionIcon,
-  MessageCirclePlus: BubbleChatAddIcon,
-  MessageSquarePlus: BubbleChatAddIcon,
-  MessageSquare: BubbleChatIcon,
-  Mic: Mic02Icon,
-  Minimize2: CollapseIcon,
-  MoreHorizontal: MoreHorizontalIcon,
-  NewTab: DashedLine02Icon,
-  PackageReceive: PackageReceiveIcon,
-  Palette: PaletteStrokeRoundedIcon,
-  PanelBottom: SidebarBottomIcon,
-  PanelLeft: SidebarLeftIcon,
-  PanelRight: SidebarRightIcon,
-  Paperclip: AttachmentIcon,
-  Pause: PauseIcon,
-  Pin: PinIcon,
-  PinOff: PinOffIcon,
-  Play: PlayIcon,
-  Plus: PlusSignIcon,
-  Puzzle: PuzzleIcon,
-  Repeat: RepeatIcon,
-  RotateCcw: Refresh01Icon,
-  Rows2: LayoutTwoRowIcon,
-  Rows3: LayoutThreeRowIcon,
-  Search: Search01Icon,
-  Sent: SentIcon,
-  Settings: Settings01Icon,
-  SideChat: MessageAdd02Icon,
-  ClosePluginPane: Cancel01Icon,
-  CloseThreadPane: Cancel01Icon,
-  SlidersHorizontal: SlidersHorizontalIcon,
-  Smartphone: SmartPhone01Icon,
-  SmartWatch: SmartWatch01Icon,
-  Sort: Sorting01Icon,
-  Tablet: Tablet01Icon,
-  Tv: Tv01Icon,
-  VisionPro: AppleVisionProIcon,
-  Spinner: DashedLineCircleIcon,
-  Square: SquareIcon,
-  Star: StarIcon,
-  Target: Target02Icon,
-  Terminal: ComputerTerminal01Icon,
-  TextWrap: TextWrapIcon,
-  TimeSchedule: TimeScheduleIcon,
-  Toolbox: ToolboxIcon,
-  Trash2: Delete02Icon,
-  UserRound: UserIcon,
-  UserRoundPlus: UserAdd01Icon,
-  Workflow: WorkflowCircle03Icon,
-  X: Cancel01Icon,
-  Zap: ZapIcon,
-  ZoomIn: ZoomInAreaIcon,
-  ZoomOut: ZoomOutAreaIcon,
-} as const satisfies Record<string, IconSvgElement>;
+type LocalIconName = keyof typeof LOCAL_ICONS;
 
-export type IconName = keyof typeof ICON_MAP;
+export type HostIconName =
+  | "AlertCircle"
+  | "AlertTriangle"
+  | "ArrowReloadHorizontal"
+  | "ChartColumn"
+  | "Check"
+  | "ChevronDown"
+  | "ChevronLeft"
+  | "ChevronRight"
+  | "ChevronUp"
+  | "Circle"
+  | "CircleCheck"
+  | "CircleQuestion"
+  | "CircleX"
+  | "Copy"
+  | "Edit"
+  | "ExternalLink"
+  | "Eye"
+  | "File"
+  | "GridView"
+  | "Info"
+  | "Laptop"
+  | "Layers"
+  | "ListTodo"
+  | "ListView"
+  | "Loading"
+  | "MoreHorizontal"
+  | "Play"
+  | "RotateCcw"
+  | "Search"
+  | "Settings"
+  | "Smartphone"
+  | "Square"
+  | "Toolbox"
+  | "X";
 
-export const ICON_NAMES = Object.keys(ICON_MAP) as readonly IconName[];
+export type IconName = HostIconName | LocalIconName;
 
 export interface IconProps {
   name: IconName;
   className?: string;
   "aria-hidden"?: boolean | "true" | "false";
   "aria-label"?: string;
+  "data-icon"?: string;
+}
+
+function isLocalIcon(name: IconName): name is LocalIconName {
+  return name in LOCAL_ICONS;
 }
 
 export function Icon({
@@ -437,14 +174,36 @@ export function Icon({
   className,
   "aria-hidden": ariaHidden,
   "aria-label": ariaLabel,
+  "data-icon": dataIcon,
 }: IconProps) {
+  if (isLocalIcon(name)) {
+    const shapes = LOCAL_ICONS[name];
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        className={cn("size-4", className)}
+        aria-hidden={ariaHidden ?? (ariaLabel ? undefined : true)}
+        aria-label={ariaLabel}
+        data-icon={dataIcon ?? name}
+      >
+        {shapes.map(([tag, props], index) =>
+          tag === "circle" ? (
+            <circle key={index} {...props} />
+          ) : (
+            <path key={index} {...props} />
+          ),
+        )}
+      </svg>
+    );
+  }
   return (
-    <HugeiconsIcon
-      icon={ICON_MAP[name]}
+    <HostIcon
+      name={name}
       className={cn(className)}
       aria-hidden={ariaHidden}
       aria-label={ariaLabel}
-      data-icon={name}
     />
   );
 }

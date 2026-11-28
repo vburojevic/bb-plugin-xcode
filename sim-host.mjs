@@ -479,7 +479,7 @@ export function createFilteredServer(
       if (pixel[2] === "avcc") {
         try {
           fanout.attach(udid, res);
-        } catch (error) {
+        } catch {
           release();
           if (res.headersSent) res.destroy();
           else refuse(res, 502, "Capture host error");

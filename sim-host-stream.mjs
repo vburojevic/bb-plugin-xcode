@@ -464,7 +464,7 @@ export class SharedAvccFanout {
     const ended = () => {
       if (state.upstream !== upstream) return;
       state.upstream = null;
-      for (const viewer of [...state.viewers]) viewer.response.destroy();
+      for (const viewer of Array.from(state.viewers)) viewer.response.destroy();
     };
     upstream.once("end", ended);
     upstream.once("error", ended);
@@ -476,7 +476,7 @@ export class SharedAvccFanout {
     let frames;
     try {
       frames = state.parser.push(chunk);
-    } catch (error) {
+    } catch {
       this.request(state, "restart");
       return;
     }
@@ -591,7 +591,7 @@ export class SharedAvccFanout {
       // Diagnostics cannot retain an upstream or a viewer.
     }
     void this.closeUpstream(state);
-    for (const viewer of [...state.viewers]) viewer.response.destroy();
+    for (const viewer of Array.from(state.viewers)) viewer.response.destroy();
   }
 
   cancelOpening(state) {

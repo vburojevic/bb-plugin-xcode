@@ -633,7 +633,7 @@ export class RemoteBuilds {
    * rather than hanging on a plugin that no longer exists.
    */
   dispose(): void {
-    for (const runId of [...this.waiters.keys()]) {
+    for (const runId of this.waiters.keys()) {
       this.release(runId, {
         exitCode: null,
         signal: null,

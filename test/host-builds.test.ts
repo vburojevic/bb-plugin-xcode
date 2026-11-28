@@ -37,7 +37,7 @@ const dirs: string[] = [];
 const harnesses: Array<{ experimental_dispose(): Promise<void> }> = [];
 afterEach(async () => {
   for (const harness of harnesses.splice(0)) await harness.experimental_dispose();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 function workspace() {

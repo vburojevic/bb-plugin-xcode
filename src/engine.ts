@@ -554,7 +554,7 @@ export class Engine {
     // Hysteresis: only repeated absence moves a run to `finishing`, and the
     // end time is when the process was last SEEN — our detection grace is
     // never billed to the build.
-    for (const [key, entry] of [...this.live]) {
+    for (const [key, entry] of this.live) {
       if (entry.hostId !== hostId || seenKeys.has(key)) continue;
       entry.misses += 1;
       if (entry.misses < MISSES_BEFORE_FINISHING) continue;

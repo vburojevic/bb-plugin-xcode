@@ -92,7 +92,9 @@ describe("app.css", () => {
     // Scanning whole files would flag ordinary JS — `[onStart, onRefresh]` is
     // a dependency array, not a utility. Only class strings can be dropped by
     // the Tailwind pass, so only class strings are checked.
-    for (const source of componentSources()) {
+    const sources = componentSources();
+    expect(sources.length).toBeGreaterThan(0);
+    for (const source of sources) {
       const text = readFileSync(source, "utf8");
       const offenders: string[] = [];
       for (const match of text.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\}|\{"([^"]*)"\})/g)) {
@@ -110,7 +112,7 @@ function componentSources(): string[] {
   const roots = ["app.tsx", "app", "components"];
   const out: string[] = [];
   const walk = (relative: string): void => {
-    const path = fileURLToPath(new URL(`../${relative}`, import.meta.url));
+    const path = fileURLToPath(new URL(`../../${relative}`, import.meta.url));
     if (!existsSync(path)) return;
     const stats = statSync(path);
     if (stats.isFile()) {
@@ -126,21 +128,27 @@ function componentSources(): string[] {
 describe("the compiled stylesheet", () => {
   const DIST_CSS = fileURLToPath(new URL("../../dist/app.css", import.meta.url));
 
-  it.skipIf(!existsSync(DIST_CSS))("keeps the authored CSS outside the @scope block", () => {
-    // Compiled plugin CSS is `@scope`-wrapped and matches DESCENDANTS only,
-    // never the scope root itself — so a tone class on a root element would
-    // compile, ship, and do nothing. Imported CSS is preserved unscoped, and
-    // this asserts it stayed that way.
+  it.skipIf(!existsSync(DIST_CSS))("keeps the authored CSS outside the scoped utility block", () => {
+    // Compiled plugin CSS scopes Tailwind utilities (via `@scope` or `@layer utilities`
+    // with `:where([data-bb-plugin=xcode]...)`) while preserving authored `app.css`
+    // unscoped so root-level classes like `.bbxs-tone` and `.bbx-stack-card` still match.
     const css = readFileSync(DIST_CSS, "utf8");
-    const scopeAt = css.indexOf("@scope");
-    const toneAt = css.indexOf(".bbxs-tone");
+    const toneAt = css.indexOf(".bbxs-tone{");
     expect(toneAt).toBeGreaterThan(-1);
-    if (scopeAt === -1) return;
-    // The authored block is appended after the scoped Tailwind output, so the
-    // last `}` before it closes the scope.
-    const between = css.slice(scopeAt, toneAt);
-    const opens = (between.match(/\{/g) ?? []).length;
-    const closes = (between.match(/\}/g) ?? []).length;
-    expect(closes).toBeGreaterThanOrEqual(opens);
+    const utilitiesAt = css.indexOf("@layer utilities");
+    if (utilitiesAt !== -1) {
+      expect(toneAt).toBeGreaterThan(utilitiesAt);
+      const between = css.slice(utilitiesAt, toneAt);
+      const opens = (between.match(/\{/g) ?? []).length;
+      const closes = (between.match(/\}/g) ?? []).length;
+      expect(closes).toBeGreaterThanOrEqual(opens);
+    }
+    const scopeAt = css.indexOf("@scope");
+    if (scopeAt !== -1) {
+      const between = css.slice(scopeAt, toneAt);
+      const opens = (between.match(/\{/g) ?? []).length;
+      const closes = (between.match(/\}/g) ?? []).length;
+      expect(closes).toBeGreaterThanOrEqual(opens);
+    }
   });
 });

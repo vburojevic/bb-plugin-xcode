@@ -138,7 +138,7 @@ export class ProcessObserver {
       activity.branch = git.branch;
       activity.worktree = git.worktree;
     }
-    for (const pid of [...this.cwdCache.keys()]) {
+    for (const pid of this.cwdCache.keys()) {
       if (!activities.some((activity) => activity.pid === pid)) this.cwdCache.delete(pid);
     }
     return activities;
@@ -181,7 +181,7 @@ export class ProcessObserver {
     now: number,
   ): Promise<void> {
     const services = buildServices(procs);
-    for (const [pid, claim] of [...this.claims]) {
+    for (const [pid, claim] of this.claims) {
       const service = services.find((entry) => entry.pid === pid);
       if (!service || !sameStart(service.startedAt, claim.startedAt)) this.claims.delete(pid);
     }
