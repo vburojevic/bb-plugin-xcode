@@ -175,6 +175,10 @@ export interface Ctx {
     rootPath: string,
     frameId: string,
   ): Promise<{ ok: true; path: string } | { ok: false; reason: string }>;
+  /** Server-owned MP4 recording session manager (`serve-sim` 0.1.49+). */
+  recordings?: import("./recording.js").RecordingManager;
+  /** Authenticated `bb.host` bridge for simulators and Stills on other enrolled Macs. */
+  remote?: import("./remote-sim.js").RemoteSimBridge;
   isDisposed(): boolean;
 }
 
@@ -191,10 +195,12 @@ export function framesRootOf(db: Db): string {
 export function cleanScopeHints(hints?: {
   threadId?: string | null;
   projectId?: string | null;
-} | null): { threadId?: string; projectId?: string } {
+  cwd?: string | null;
+} | null): { threadId?: string; projectId?: string; cwd?: string } {
   if (!hints) return {};
   return {
     ...(typeof hints.threadId === "string" && hints.threadId !== "" ? { threadId: hints.threadId } : {}),
     ...(typeof hints.projectId === "string" && hints.projectId !== "" ? { projectId: hints.projectId } : {}),
+    ...(typeof hints.cwd === "string" && hints.cwd !== "" ? { cwd: hints.cwd } : {}),
   };
 }

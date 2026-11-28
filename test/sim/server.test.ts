@@ -162,6 +162,7 @@ describe("registrations", () => {
       { method: "GET", path: "/presence", auth: "local" },
       { method: "GET", path: "/stream", auth: "local" },
       { method: "GET", path: "/image", auth: "local" },
+      { method: "GET", path: "/recording", auth: "local" },
     ]);
     // Registered only when `allowAgentCapture` is on. A captured frame is sent
     // to the model provider, and a setting that turns that off has to actually
@@ -193,6 +194,32 @@ describe("registrations", () => {
     for (const route of harness.registrations.httpRoutes) {
       expect(route.auth).toBe("local");
     }
+  });
+
+  it("serves valid MP4 recordings via GET /recording and rejects bad ids or symlinks", async () => {
+    const harness = await load();
+    expect((await harness.fetchHttp("GET", "/recording?id=../etc/passwd")).status).toBe(404);
+    expect((await harness.fetchHttp("GET", "/recording?id=rec_0123456789abcdef")).status).toBe(404);
+
+    const recDir = join(harness.dbPath, "..", "recordings");
+    mkdirSync(recDir, { recursive: true });
+    const mp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    writeFileSync(join(recDir, "rec_0123456789abcdef.mp4"), mp4);
+    const outside = join(harness.dbPath, "..", "outside.mp4");
+    writeFileSync(outside, mp4);
+    symlinkSync(outside, join(recDir, "rec_fedcba9876543210.mp4"));
+
+    // Symlinked file inside recordings dir is refused.
+    expect((await harness.fetchHttp("GET", "/recording?id=rec_fedcba9876543210")).status).toBe(404);
+
+    // Real file streams with strict download headers.
+    const ok = await harness.fetchHttp("GET", "/recording?id=rec_0123456789abcdef");
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("video/mp4");
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+    expect(ok.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(ok.headers.get("content-disposition")).toContain("attachment; filename=");
+    expect(Buffer.from(await ok.arrayBuffer())).toEqual(mp4);
   });
 });
 

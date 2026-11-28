@@ -87,6 +87,10 @@ export interface LiveDeps {
   log: (level: "info" | "warn" | "error", message: string) => void;
   /** Something changed that a mounted panel would want to know about. */
   publish: () => void;
+  /** Return `false` to defer idle capture-host parking (e.g., during an active MP4 recording). */
+  canParkCapture?: () => boolean;
+  /** Called whenever a device session stops, switches, dies, or the capture host exits. */
+  onSessionEnded?: (udid?: string) => void;
   now?: () => number;
 }
 
@@ -180,8 +184,10 @@ export class LiveService {
    */
   private handleHostExit(code: number | null, signal: NodeJS.Signals | null, expected: boolean): void {
     if (expected || this.disposed) return;
+    const endedUdid = this.session?.device.udid;
     this.child = null;
     this.generation += 1;
+    this.deps.onSessionEnded?.(endedUdid);
 
     this.crashTimestamps = [...this.recentCrashes(), this.now()];
     this.deps.log(
@@ -272,6 +278,18 @@ export class LiveService {
    */
   private async parkCapture(): Promise<void> {
     if (this.viewers > 0 || this.disposed) return;
+    if (this.deps.canParkCapture !== undefined && !this.deps.canParkCapture()) {
+      this.clearViewerIdleTimer();
+      this.viewerIdleTimer = setTimeout(() => {
+        this.viewerIdleTimer = null;
+        detach(
+          () => this.parkCapture(),
+          (error) => this.deps.log("warn", `idle capture parking failed: ${describe(error)}`),
+        );
+      }, VIEWER_IDLE_MS);
+      this.viewerIdleTimer.unref?.();
+      return;
+    }
     this.clearReconnectTimer();
     const session = this.session;
     if (session !== null) {
@@ -281,6 +299,7 @@ export class LiveService {
       session.kind = "waiting-frame";
       session.reason = null;
     }
+    this.deps.onSessionEnded?.(session?.device.udid);
     this.stopHost();
     if (session !== null) this.deps.publish();
   }
@@ -475,6 +494,7 @@ export class LiveService {
     if (this.session?.device.udid !== udid) return;
 
     if (!booted) {
+      this.deps.onSessionEnded?.(udid);
       this.session.hid?.close();
       this.session.hid = null;
       this.session.kind = "dead";
@@ -551,6 +571,7 @@ export class LiveService {
     this.clearReconnectTimer();
     const session = this.session;
     if (session === null) return;
+    this.deps.onSessionEnded?.(session.device.udid);
     session.abort.abort();
     session.hid?.close();
     this.session = null;

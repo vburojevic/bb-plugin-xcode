@@ -30,6 +30,33 @@ const runStatus = z.enum([
 
 /** A build id: base36 time, a dash, random hex. Never a path. */
 export const buildIdSchema = z.string().regex(/^[a-z0-9]{1,16}-[a-f0-9]{8,32}$/);
+/** A CoreSimulator device UDID. */
+export const simUdidSchema = z
+  .string()
+  .regex(/^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/);
+
+const remoteSimDeviceSchema = z
+  .object({
+    udid: simUdidSchema,
+    name: z.string().max(256),
+    state: z.string().max(64),
+    osVersion: z.string().max(64),
+    platform: z.enum(["iOS", "iPadOS", "tvOS", "watchOS", "visionOS", "unknown"]),
+    family: z.enum(["iphone", "ipad", "tv", "watch", "vision", "unknown"]),
+    isAvailable: z.boolean(),
+    lastBootedAt: z.number().nullable(),
+  })
+  .strict();
+
+const remoteStillsFrameMetaSchema = z
+  .object({
+    filename: z.string().min(1).max(512),
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+    bytes: z.number().int().positive(),
+    sidecarJson: z.string().max(64 * 1024).nullable(),
+  })
+  .strict();
 
 const argvSchema = z.array(z.string().max(8192)).min(1).max(520);
 
@@ -429,6 +456,111 @@ export const hostContract = defineRpcContract({
       })
       .strict(),
   },
+  // ---- Simulators & Stills on another enrolled Mac (no network listener) ----
+  //
+  // All payloads stay well under bb's 8 MiB host-RPC limit. Screenshots are
+  // downscaled to JPEG before encoding, and Stills frames are retrieved in
+  // bounded batches keyed by a server-minted run id.
+  simDevices: {
+    experimental_retryable: true,
+    input: z.object({}).strict(),
+    output: z
+      .object({
+        devices: z.array(remoteSimDeviceSchema).max(200),
+        bootedUdids: z.array(simUdidSchema).max(64),
+        installedPlatforms: z.array(z.string().max(32)).max(16),
+      })
+      .strict(),
+  },
+  simBoot: {
+    input: z.object({ udid: simUdidSchema }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string().max(2000) }).strict(),
+  },
+  simShutdown: {
+    input: z.object({ udid: simUdidSchema }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string().max(2000) }).strict(),
+  },
+  simCapture: {
+    input: z
+      .object({
+        udid: simUdidSchema,
+        maxEdge: z.number().int().min(128).max(2048).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        jpegBase64: z.string().max(4 * 1024 * 1024),
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+        bytes: z.number().int().positive(),
+        deviceName: z.string().max(256),
+        osVersion: z.string().max(64),
+      })
+      .strict(),
+  },
+  stillsStart: {
+    input: z
+      .object({
+        runId: buildIdSchema,
+        root: machinePath,
+        projectRelPath: z.string().max(1024).optional(),
+        scheme: z.string().max(256).optional(),
+        device: z.string().max(128).optional(),
+      })
+      .strict(),
+    output: z.discriminatedUnion("ok", [
+      z
+        .object({
+          ok: z.literal(true),
+          runId: buildIdSchema,
+          device: z
+            .object({
+              udid: simUdidSchema,
+              name: z.string().max(256),
+              osVersion: z.string().max(64),
+              scale: z.number().int().min(1).max(4),
+            })
+            .strict(),
+          arch: z.string().max(32),
+          scheme: z.string().max(256),
+          commitSha: z.string().max(64).nullable(),
+          branch: z.string().max(256).nullable(),
+          manifest: z.array(z.string().max(512)).max(1000),
+          manifestRan: z.boolean(),
+          frames: z.array(remoteStillsFrameMetaSchema).max(1000),
+          error: z.string().max(4000).nullable(),
+        })
+        .strict(),
+      z.object({ ok: z.literal(false), message: z.string().max(4000) }).strict(),
+    ]),
+  },
+  stillsReadFrames: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        runId: buildIdSchema,
+        filenames: z.array(z.string().min(1).max(512)).min(1).max(32),
+      })
+      .strict(),
+    output: z
+      .object({
+        frames: z
+          .array(
+            z
+              .object({
+                filename: z.string().max(512),
+                pngBase64: z.string().max(4 * 1024 * 1024),
+              })
+              .strict(),
+          )
+          .max(32),
+      })
+      .strict(),
+  },
+  stillsCleanup: {
+    input: z.object({ runId: buildIdSchema }).strict(),
+    output: z.object({ ok: z.boolean() }).strict(),
+  },
 });
 
 export const hostSignals = {
@@ -456,3 +588,8 @@ export type DiscoverRootsReply = z.output<(typeof hostContract)["discoverRoots"]
 export type SummarizeBundleResult = z.output<(typeof hostContract)["summarizeBundle"]["output"]>;
 export type InspectBundlesReply = z.output<(typeof hostContract)["inspectBundles"]["output"]>;
 export type StartBuildResult = z.output<(typeof hostContract)["startBuild"]["output"]>;
+export type RemoteSimDevice = z.infer<typeof remoteSimDeviceSchema>;
+export type RemoteSimDevicesReply = z.output<(typeof hostContract)["simDevices"]["output"]>;
+export type RemoteSimCaptureReply = z.output<(typeof hostContract)["simCapture"]["output"]>;
+export type RemoteStillsStartReply = z.output<(typeof hostContract)["stillsStart"]["output"]>;
+export type RemoteStillsReadFramesReply = z.output<(typeof hostContract)["stillsReadFrames"]["output"]>;

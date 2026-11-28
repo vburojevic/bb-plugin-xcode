@@ -50,6 +50,40 @@ const LOCAL_ICONS = {
       },
     ],
   ],
+  Square: [
+    [
+      "path",
+      {
+        d: "M6 7.5C6 6.67157 6.67157 6 7.5 6H16.5C17.3284 6 18 6.67157 18 7.5V16.5C18 17.3284 17.3284 18 16.5 18H7.5C6.67157 18 6 17.3284 6 16.5V7.5Z",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.75",
+      },
+    ],
+  ],
+  Video: [
+    [
+      "path",
+      {
+        d: "M3 8.5C3 7.11929 4.11929 6 5.5 6H13.5C14.8807 6 16 7.11929 16 8.5V15.5C16 16.8807 14.8807 18 13.5 18H5.5C4.11929 18 3 16.8807 3 15.5V8.5Z",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+    [
+      "path",
+      {
+        d: "M16 10.5L20.2 7.8C20.866 7.372 21.75 7.85 21.75 8.64V15.36C21.75 16.15 20.866 16.628 20.2 16.2L16 13.5",
+        stroke: "currentColor",
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        strokeWidth: "1.5",
+      },
+    ],
+  ],
   SmartWatch: [
     ["circle", { cx: "12", cy: "12", r: "6", stroke: "currentColor", strokeWidth: "1.5" }],
     [

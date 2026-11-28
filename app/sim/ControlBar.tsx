@@ -8,7 +8,7 @@
  * are not one taxonomy. Above it, input affordances. Below it, under a heading
  * that names them, the two that end something.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconName } from "@/components/ui/icon";
 import {
@@ -22,7 +22,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EraseDialog } from "./EraseDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
-import type { LiveState } from "./useLive";
+import type { LiveState, RecordingState } from "./useLive";
 import type { Step } from "../../src/sim/steps.js";
 
 export interface ControlBarProps {
@@ -34,6 +34,16 @@ export interface ControlBarProps {
   /** What a shutdown would end right now, if anything. Drives the confirmation. */
   shutdownEnds: string | null;
   busy?: boolean;
+  recording?: RecordingState | null;
+  onStartRecording?: () => void;
+  onStopRecording?: () => void;
+}
+
+function formatRecordingClock(startedAt: number | null, now: number): string {
+  if (startedAt === null) return "0:00";
+  const sec = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const min = Math.floor(sec / 60);
+  return `${min}:${String(sec % 60).padStart(2, "0")}`;
 }
 
 export function ControlBar({
@@ -44,9 +54,24 @@ export function ControlBar({
   onErase,
   shutdownEnds,
   busy = false,
+  recording = null,
+  onStartRecording,
+  onStopRecording,
 }: ControlBarProps) {
   const [erasing, setErasing] = useState(false);
   const [confirmingShutdown, setConfirmingShutdown] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const isRecording =
+    recording?.recording === true &&
+    recording.udid !== null &&
+    recording.udid === state.device?.udid;
+
+  useEffect(() => {
+    if (!isRecording) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [isRecording]);
 
   const live = state.kind === "streaming" || state.kind === "waiting-frame";
   const device = state.device;
@@ -58,6 +83,34 @@ export function ControlBar({
         <Icon name="Eye" className="size-3.5" />
         Capture
       </Button>
+
+      {onStartRecording && onStopRecording ? (
+        isRecording ? (
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={busy}
+            onClick={onStopRecording}
+            aria-label="Stop recording"
+            className="gap-1.5 tabular-nums pointer-coarse:h-9"
+          >
+            <Icon name="Square" className="size-3" aria-hidden />
+            {formatRecordingClock(recording?.startedAt ?? null, now)}
+          </Button>
+        ) : (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={!live || busy}
+            onClick={onStartRecording}
+            aria-label="Record MP4"
+            className="gap-1.5 pointer-coarse:h-9"
+          >
+            <Icon name="Video" className="size-3.5" aria-hidden />
+            Record
+          </Button>
+        )
+      ) : null}
 
       <div className="ml-auto flex items-center gap-0.5">
         <Control

@@ -10,8 +10,12 @@
  * on a session that may be about to fail. Liveness is `/config` returning
  * non-zero dimensions.
  */
+import { createWriteStream } from "node:fs";
+import { rm } from "node:fs/promises";
 import { request } from "node:http";
 import type { IncomingMessage } from "node:http";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 export interface SimHostAddress {
   port: number;
@@ -22,6 +26,8 @@ export interface SimHostAddress {
 
 /** A single encoded simulator frame must remain bounded even if the child lies. */
 export const MAX_JPEG_FRAME_BYTES = 32 * 1024 * 1024;
+/** Upper ceiling for a single MP4 recording written to disk. */
+export const MAX_RECORDING_BYTES = 128 * 1024 * 1024;
 
 export class SimHostError extends Error {
   constructor(
@@ -476,4 +482,227 @@ export async function grabFrame(
  */
 export function streamPath(udid: string, codec: "avcc" | "mjpeg" = "mjpeg"): string {
   return `/helper/${udid}/stream.${codec}`;
+}
+
+export interface RecordingStatus {
+  recording: boolean;
+  startedAt: string | null;
+  limitReached: boolean;
+  holdExpiresAt: string | null;
+}
+
+export interface RecordingOptions {
+  codec?: "h264" | "hevc";
+  fps?: number;
+  bitrate?: number;
+}
+
+export interface RecordingStarted {
+  recording: true;
+  startedAt: string;
+  token: string;
+}
+
+export interface RecordingStopResult {
+  bytes: number;
+  filename: string;
+  meta: Record<string, unknown> | null;
+}
+
+export async function recordingStatus(
+  address: SimHostAddress,
+  udid: string,
+  signal?: AbortSignal,
+): Promise<RecordingStatus> {
+  const response = await open(address, {
+    method: "GET",
+    path: `/helper/${udid}/recording`,
+    timeoutMs: 5_000,
+    signal,
+  });
+  const status = response.statusCode ?? 0;
+  const text = (await readBinaryBody(response, 64 * 1024, 5_000, `/helper/${udid}/recording`)).toString("utf8");
+  if (status !== 200) {
+    throw new SimHostError(extractJsonError(text) ?? `Recording status returned ${status}.`, status);
+  }
+  const parsed = safeJsonObject(text);
+  return {
+    recording: parsed?.recording === true,
+    startedAt: typeof parsed?.startedAt === "string" ? parsed.startedAt : null,
+    limitReached: parsed?.limitReached === true,
+    holdExpiresAt: typeof parsed?.holdExpiresAt === "string" ? parsed.holdExpiresAt : null,
+  };
+}
+
+export async function recordingStart(
+  address: SimHostAddress,
+  udid: string,
+  options: RecordingOptions = {},
+  signal?: AbortSignal,
+): Promise<RecordingStarted> {
+  const params = new URLSearchParams();
+  if (options.codec !== undefined) params.set("codec", options.codec);
+  if (options.fps !== undefined) params.set("fps", String(Math.round(options.fps)));
+  if (options.bitrate !== undefined) params.set("bitrate", String(Math.round(options.bitrate)));
+  const query = params.toString();
+  const path = `/helper/${udid}/recording/start${query === "" ? "" : `?${query}`}`;
+  const response = await open(address, {
+    method: "POST",
+    path,
+    body: {},
+    timeoutMs: 15_000,
+    signal,
+  });
+  const status = response.statusCode ?? 0;
+  const text = (await readBinaryBody(response, 64 * 1024, 15_000, path)).toString("utf8");
+  if (status !== 200) {
+    throw new SimHostError(extractJsonError(text) ?? `Could not start recording (${status}).`, status);
+  }
+  const parsed = safeJsonObject(text);
+  if (parsed?.recording !== true || typeof parsed.startedAt !== "string" || typeof parsed.token !== "string") {
+    throw new SimHostError("The capture host returned an unexpected recording response.", status);
+  }
+  return { recording: true, startedAt: parsed.startedAt, token: parsed.token };
+}
+
+export const SAFE_RECORDING_FILENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.mp4$/;
+
+export function sanitizeRecordingFilename(raw: string | null | undefined, fallback: string): string {
+  const safeFallback = SAFE_RECORDING_FILENAME_PATTERN.test(fallback) ? fallback : "simulator-recording.mp4";
+  if (typeof raw !== "string") return safeFallback;
+  const trimmed = raw.trim();
+  if (!SAFE_RECORDING_FILENAME_PATTERN.test(trimmed) || trimmed.includes("..")) {
+    return safeFallback;
+  }
+  return trimmed;
+}
+
+/**
+ * Stop an active MP4 recording and stream the finalized bytes directly to a
+ * private destination file without buffering the video on the Node heap.
+ */
+export async function recordingStopToFile(
+  address: SimHostAddress,
+  udid: string,
+  destPath: string,
+  options: { token?: string; maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<RecordingStopResult> {
+  if (options.signal?.aborted) {
+    throw new SimHostError("Recording stop aborted.", null);
+  }
+  const maxBytes = options.maxBytes ?? MAX_RECORDING_BYTES;
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const params = new URLSearchParams();
+  if (options.token !== undefined && options.token !== "") params.set("token", options.token);
+  const query = params.toString();
+  const path = `/helper/${udid}/recording/stop${query === "" ? "" : `?${query}`}`;
+
+  const response = await open(address, {
+    method: "POST",
+    path,
+    body: {},
+    timeoutMs,
+    signal: options.signal,
+  });
+  const status = response.statusCode ?? 0;
+  if (status !== 200) {
+    const text = (await readBinaryBody(response, 64 * 1024, 10_000, path)).toString("utf8");
+    throw new SimHostError(extractJsonError(text) ?? `Could not stop recording (${status}).`, status);
+  }
+
+  const rawLength = response.headers["content-length"];
+  const declared =
+    typeof rawLength === "string" && /^\d+$/.test(rawLength.trim())
+      ? Number(rawLength.trim())
+      : Number.NaN;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    response.destroy();
+    throw new SimHostError("The recording exceeded the safety size limit.", status);
+  }
+  if (options.signal?.aborted) {
+    response.destroy();
+    throw new SimHostError("Recording stop aborted.", null);
+  }
+
+  const rawMeta = response.headers["x-serve-sim-recording"];
+  const meta = typeof rawMeta === "string" ? safeJsonObject(rawMeta) : null;
+  const disposition = response.headers["content-disposition"];
+  const filenameMatch = typeof disposition === "string" ? /filename="([^"]+)"/.exec(disposition) : null;
+  const fallbackName = `simulator-${udid.slice(0, 8).toLowerCase()}.mp4`;
+  const filename = sanitizeRecordingFilename(filenameMatch?.[1], fallbackName);
+
+  const writer = createWriteStream(destPath, { flags: "wx", mode: 0o600 });
+  const writerClosed = new Promise<void>((resolve) => {
+    if (writer.closed) resolve();
+    else writer.once("close", () => resolve());
+  });
+  let totalBytes = 0;
+  const sizeLimiter = new Transform({
+    transform(chunk, _encoding, callback) {
+      const size = Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk as Uint8Array);
+      totalBytes += size;
+      if (totalBytes > maxBytes) {
+        callback(new SimHostError("The recording exceeded the safety size limit.", status));
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+
+  const controller = new AbortController();
+  const onCallerAbort = (): void => {
+    controller.abort(new SimHostError("Recording stop aborted.", null));
+  };
+  options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new SimHostError("Timed out reading the finalized MP4 recording.", null));
+  }, timeoutMs);
+  timer.unref?.();
+
+  try {
+    await pipeline(response, sizeLimiter, writer, { signal: controller.signal });
+    if (!response.complete) {
+      throw new SimHostError("The capture host ended the recording stream early.", status);
+    }
+    if (totalBytes === 0) {
+      throw new SimHostError("The capture host returned an empty recording.", status);
+    }
+    if (Number.isFinite(declared) && declared > 0 && totalBytes !== declared) {
+      throw new SimHostError(
+        `The recording was truncated (${totalBytes} of ${declared} bytes received).`,
+        status,
+      );
+    }
+    return { bytes: totalBytes, filename, meta };
+  } catch (error) {
+    response.destroy();
+    writer.destroy();
+    await writerClosed;
+    await rm(destPath, { force: true }).catch(() => undefined);
+    if (controller.signal.aborted && controller.signal.reason instanceof Error) {
+      throw controller.signal.reason;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+
+function safeJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractJsonError(text: string): string | null {
+  const parsed = safeJsonObject(text);
+  if (typeof parsed?.message === "string" && parsed.message.trim() !== "") return parsed.message.trim();
+  if (typeof parsed?.error === "string" && parsed.error.trim() !== "") return parsed.error.trim();
+  return null;
 }

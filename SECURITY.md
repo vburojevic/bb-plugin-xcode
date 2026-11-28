@@ -10,11 +10,13 @@ The focused security regression suites are:
 - `test/build-security.test.ts`
 - `test/agent-scope-security.test.ts`
 - `test/host-builds.test.ts`
+- `test/host-sim.test.ts`
 - `test/remote-builds.test.ts`
 - `test/bounded-file.test.ts`
 - `test/stream.test.ts`
 - `test/sim/sim-host-security.test.ts`
 - `test/sim/sim-host-client-security.test.ts`
+- `test/sim/recording.test.ts`
 - `test/sim/connection-limit.test.ts`
 - `test/sim/private-stream-routes.test.ts`
 - `test/sim/private-transport-source.test.ts`
@@ -109,6 +111,34 @@ checkout path on the same branch, so a path or checkout-name match only counts
 for a run on the scope's own machine; a thread can never read, wait on or stop
 a build on another Mac through such a match.
 
+### Simulators and Stills on another Mac
+
+When a project checkout or simulator lives on an enrolled remote Mac, simulator
+listing, boot/shutdown, bounded screenshot capture, and Stills preview rendering
+run inside that Mac's `bb.host` worker (`host.ts`, `src/host/sim.ts`) over bb's
+authenticated host-RPC channel. Zero network listeners, shared ports, or tunnels
+are opened on the remote Mac.
+
+- Remote device discovery caches per-host results with offline backoff and
+  explicit per-call timeouts, and validates every UDID against strict UUID syntax.
+- Remote `simBoot` and `simShutdown` require server-side host-owned confirmation
+  naming the remote Mac and simulator UDID before contacting the worker.
+- Remote `bb xcode sim shot --host <mac>` requires host-owned confirmation when
+  crossing out of the invoking thread's checkout host, and acquires a per-device
+  lease (`remote:<hostId>:<udid>`).
+- Remote screenshots are captured via fixed `/usr/bin/xcrun`, downscaled to JPEG,
+  validated via JPEG header parsing, capped at 2 MiB raw, and budgeted through
+  `beforeFrameImport`.
+- Remote Stills runs enforce concurrency limits, checkout and project-path
+  confinement (`confinedBuildCwd` + `assertConfinedFsPath`, skipping symlinks),
+  strict Xcode scheme/target allowlist validation (blocking `-` and `@`
+  response-file injection), exclusive per-run staging directories, cumulative
+  sidecar/reply ceilings well below bb's 8 MiB host-RPC limit, 4 MiB base64
+  frame-transfer batches with `O_NOFOLLOW`, server-side PNG header and
+  decompression-bomb validation, and cleanup in `finally` plus 2-hour stale
+  directory sweeping. Remote Stills execution requires host-owned confirmation
+  naming the target remote Mac and checkout path.
+
 ## Simulator capture host
 
 `serve-sim` runs in a disposable child process on an ephemeral `127.0.0.1`
@@ -128,6 +158,12 @@ The child wrapper:
 - caps all external pixel responses, across direct/proxied callers and both
   codecs, at four;
 - exposes encoder counters only through a master-header-only status route;
+- exposes MP4 recording control (`/helper/<udid>/recording`, `/recording/start`,
+  `/recording/stop`) only through master-header-only routes, streaming MP4 bytes
+  unbuffered straight to mode-`0600` files inside `<dataDir>/recordings`
+  (capped at 5 minutes, 128 MiB per clip, and 10 retained clips; served through
+  `GET /recording` with `auth: "local"`, strict id validation, `realpath`
+  confinement, `O_NOFOLLOW | O_NONBLOCK`, and sanitized `Content-Disposition`);
 - bounds control bodies, JSON responses, headers, connections, frame sizes,
   and client-side reads;
 - scrubs any `execToken` from forwarded JSON as a second line of defence;

@@ -24,7 +24,12 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Icon, type IconName } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
-import { deviceClause, sectionDevices, type PickerDevice } from "./picker-model";
+import {
+  compareDeviceNames,
+  deviceClause,
+  sectionDevices,
+  type PickerDevice,
+} from "./picker-model";
 import type { DeviceList } from "./useLive";
 
 /** Search is noise for a handful of devices and oxygen for a herd of them. */
@@ -50,11 +55,22 @@ export interface DevicePickerProps {
   /** The device the live surface is currently mirroring, if any. */
   liveUdid: string | null;
   onPick: (udid: string) => void;
+  /** Capture a frame from a booted simulator on an enrolled remote Mac. */
+  onRemoteCapture?: (hostId: string, udid: string) => void;
+  /** Boot a shutdown simulator on an enrolled remote Mac. */
+  onRemoteBoot?: (hostId: string, udid: string) => void;
   /** The trigger's label; compact surfaces pass none and get the chevron. */
   label?: string | null;
 }
 
-export function DevicePicker({ devices, liveUdid, onPick, label }: DevicePickerProps) {
+export function DevicePicker({
+  devices,
+  liveUdid,
+  onPick,
+  onRemoteCapture,
+  onRemoteBoot,
+  label,
+}: DevicePickerProps) {
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement | null>(null);
 
@@ -70,7 +86,23 @@ export function DevicePicker({ devices, liveUdid, onPick, label }: DevicePickerP
 
   const machine = devices?.machine ?? null;
   const otherMachines = devices?.otherMachines ?? [];
-  const searchable = (devices?.devices.filter((device) => device.isAvailable).length ?? 0) >= SEARCH_THRESHOLD;
+  const remoteMachines = devices?.remoteMachines ?? [];
+  const totalRemoteDevices = remoteMachines.reduce(
+    (sum, entry) => sum + entry.devices.filter((d) => d.isAvailable).length,
+    0,
+  );
+  const searchable =
+    (devices?.devices.filter((device) => device.isAvailable).length ?? 0) + totalRemoteDevices >=
+    SEARCH_THRESHOLD;
+  const queryWords = useMemo(
+    () =>
+      query
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((word) => word !== ""),
+    [query],
+  );
 
   return (
     <DropdownMenu onOpenChange={(open) => open || setQuery("")}>
@@ -119,24 +151,26 @@ export function DevicePicker({ devices, liveUdid, onPick, label }: DevicePickerP
           </div>
         ) : null}
 
-        {machine !== null && otherMachines.length > 0 ? (
+        {machine !== null && (otherMachines.length > 0 || remoteMachines.length > 0) ? (
           <>
             <DropdownMenuLabel className="flex items-center gap-1.5">
               <Icon name="Laptop" className="size-3.5" />
               <span className="truncate">On {machine}</span>
             </DropdownMenuLabel>
-            {otherMachines.map((name) => (
-              <DropdownMenuItem key={name} disabled className="gap-1.5">
-                <Icon name="Laptop" className="size-3.5 opacity-50" />
-                <span className="truncate">{name}</span>
-                <span className="ml-auto text-xs text-muted-foreground">no simulators here</span>
-              </DropdownMenuItem>
-            ))}
-            <DropdownMenuSeparator />
+            {remoteMachines.length === 0
+              ? otherMachines.map((name) => (
+                  <DropdownMenuItem key={name} disabled className="gap-1.5">
+                    <Icon name="Laptop" className="size-3.5 opacity-50" />
+                    <span className="truncate">{name}</span>
+                    <span className="ml-auto text-xs text-muted-foreground">no simulators here</span>
+                  </DropdownMenuItem>
+                ))
+              : null}
+            {sections.total > 0 || remoteMachines.length === 0 ? <DropdownMenuSeparator /> : null}
           </>
         ) : null}
 
-        {sections.total === 0 ? (
+        {sections.total === 0 && remoteMachines.length === 0 ? (
           <DropdownMenuItem disabled>
             {devices === null
               ? "Looking for simulators…"
@@ -182,6 +216,88 @@ export function DevicePicker({ devices, liveUdid, onPick, label }: DevicePickerP
             ))}
           </div>
         ))}
+
+        {remoteMachines.map((remoteMachine, index) => {
+          const matching = remoteMachine.devices.filter((device) => {
+            if (!device.isAvailable) return false;
+            if (queryWords.length === 0) return true;
+            const haystack = `${device.name} ${device.platform} ${device.osVersion} ${device.family} ${remoteMachine.name}`.toLowerCase();
+            return queryWords.every((word) => haystack.includes(word));
+          });
+          const sortShelf = (list: typeof matching) =>
+            [...list].sort((a, b) => {
+              const osCmp = b.osVersion.localeCompare(a.osVersion, undefined, { numeric: true });
+              if (osCmp !== 0) return osCmp;
+              return compareDeviceNames(a.name, b.name);
+            });
+          const allSorted = [
+            ...sortShelf(matching.filter((d) => d.state === "Booted")),
+            ...sortShelf(matching.filter((d) => d.state !== "Booted")),
+          ];
+          const sorted = allSorted.slice(0, 12);
+          const hiddenCount = allSorted.length - sorted.length;
+          const needsSeparator =
+            index > 0 ||
+            sections.total > 0 ||
+            (machine !== null && (otherMachines.length > 0 || remoteMachines.length > 0));
+          return (
+            <div key={remoteMachine.hostId}>
+              {needsSeparator ? <DropdownMenuSeparator /> : null}
+              <DropdownMenuLabel className="flex items-center gap-1.5">
+                <Icon name="Laptop" className="size-3.5" />
+                <span className="truncate">On {remoteMachine.name} · remote</span>
+              </DropdownMenuLabel>
+              {!remoteMachine.online ? (
+                <DropdownMenuItem disabled className="text-xs text-muted-foreground">
+                  Offline
+                </DropdownMenuItem>
+              ) : sorted.length === 0 ? (
+                <DropdownMenuItem disabled className="text-xs text-muted-foreground">
+                  {queryWords.length === 0 ? "No simulators installed" : "No matching simulators"}
+                </DropdownMenuItem>
+              ) : (
+                <>
+                  {sorted.map((device) => {
+                    const booted = device.state === "Booted";
+                    const action = booted ? onRemoteCapture : onRemoteBoot;
+                    return (
+                      <DropdownMenuItem
+                        key={`${remoteMachine.hostId}:${device.udid}`}
+                        disabled={action === undefined}
+                        onSelect={() => action?.(remoteMachine.hostId, device.udid)}
+                        className="gap-2"
+                        title={`${device.name} · ${device.platform} ${device.osVersion} on ${remoteMachine.name}\n${device.udid}`}
+                      >
+                        <Icon name={familyIcon(device.family)} className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5">
+                            {booted ? (
+                              <span
+                                aria-hidden
+                                className="bbxs-tone bbxs-tone-live size-1.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: "var(--bbxs)" }}
+                              />
+                            ) : null}
+                            <span className="truncate">{device.name}</span>
+                          </span>
+                          <span className="block truncate text-xs text-muted-foreground">
+                            {booted ? "Capture frame" : "Boot on remote Mac"}
+                          </span>
+                        </span>
+                        <span className="ml-auto shrink-0 text-xs text-muted-foreground">{device.osVersion}</span>
+                      </DropdownMenuItem>
+                    );
+                  })}
+                  {hiddenCount > 0 ? (
+                    <DropdownMenuItem disabled className="text-xs text-muted-foreground">
+                      and {hiddenCount} more (search to filter)
+                    </DropdownMenuItem>
+                  ) : null}
+                </>
+              )}
+            </div>
+          );
+        })}
       </DropdownMenuContent>
     </DropdownMenu>
   );

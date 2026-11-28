@@ -60,20 +60,43 @@ import {
 } from "./xctestrun.js";
 import { SNAPSHOT_PREVIEWS_VERSION, TEST_CLASS_NAME } from "./onboard.js";
 import type { Db } from "./store.js";
+import {
+  dirOf,
+  explainEmptyRender,
+  explainNoTestAction,
+  explainRenderFailure,
+  EXPORT_ENV,
+  MANIFEST_ENV,
+  MAX_EXPORT_FRAMES,
+  MAX_EXPORT_IMAGE_EDGE,
+  MAX_EXPORT_IMAGE_PIXELS,
+  MAX_EXPORT_MANIFEST_BYTES,
+  MAX_EXPORT_MANIFEST_NAME_BYTES,
+  MAX_EXPORT_PNG_BYTES,
+  MAX_EXPORT_SIDECAR_BYTES,
+  MAX_EXPORT_TOTAL_BYTES,
+  parseManifest,
+  PREVIEWS_ENV,
+} from "./stills-common.js";
 
-/** The two variables SnapshotPreviews reads from the runner's environment. */
-export const MANIFEST_ENV = "SNAPSHOTS_ALL_IMAGE_NAMES_FILE";
-export const EXPORT_ENV = "SNAPSHOTS_EXPORT_DIR";
-/** Set so app code can gate network and analytics. Advice, not enforcement. */
-export const PREVIEWS_ENV = "SNAPSHOTS_RUNNING_FOR_PREVIEWS";
-export const MAX_EXPORT_FRAMES = 1000;
-export const MAX_EXPORT_PNG_BYTES = 32 * 1024 * 1024;
-export const MAX_EXPORT_SIDECAR_BYTES = 64 * 1024;
-export const MAX_EXPORT_TOTAL_BYTES = 512 * 1024 * 1024;
-export const MAX_EXPORT_IMAGE_EDGE = 16_384;
-export const MAX_EXPORT_IMAGE_PIXELS = 64 * 1024 * 1024;
-export const MAX_EXPORT_MANIFEST_BYTES = 1024 * 1024;
-export const MAX_EXPORT_MANIFEST_NAME_BYTES = 4096;
+export {
+  dirOf,
+  explainEmptyRender,
+  explainNoTestAction,
+  explainRenderFailure,
+  EXPORT_ENV,
+  MANIFEST_ENV,
+  MAX_EXPORT_FRAMES,
+  MAX_EXPORT_IMAGE_EDGE,
+  MAX_EXPORT_IMAGE_PIXELS,
+  MAX_EXPORT_MANIFEST_BYTES,
+  MAX_EXPORT_MANIFEST_NAME_BYTES,
+  MAX_EXPORT_PNG_BYTES,
+  MAX_EXPORT_SIDECAR_BYTES,
+  MAX_EXPORT_TOTAL_BYTES,
+  parseManifest,
+  PREVIEWS_ENV,
+};
 
 export interface StillsRunInput {
   db: Db;
@@ -108,79 +131,6 @@ export interface StillsRunResult {
   missing: string[];
   error: string | null;
   bytesTotal: number;
-}
-
-/**
- * Read the manifest SnapshotPreviews wrote.
- *
- * One name per line. Blank lines and a trailing newline are ordinary; anything
- * else is not something to guess at, so unparseable content yields an empty
- * manifest and the run reports "we don't know" rather than a wrong denominator.
- */
-export function parseManifest(text: string): string[] {
-  const names = [
-    ...new Set(
-      text
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line !== ""),
-    ),
-  ].sort();
-  if (names.length > MAX_EXPORT_FRAMES) {
-    throw new Error(`The preview manifest exceeds the ${MAX_EXPORT_FRAMES}-entry safety limit.`);
-  }
-  if (names.some((name) => Buffer.byteLength(name, "utf8") > MAX_EXPORT_MANIFEST_NAME_BYTES)) {
-    throw new Error("The preview manifest contains a name beyond the safety limit.");
-  }
-  return names;
-}
-
-/**
- * Translate SnapshotPreviews' one opaque failure into something actionable.
- *
- * `SnapshotTest.testPreview` waits 10 seconds and fails with the exact string
- * `"Did not render"`; `HeightExpansionTimeLimitInSeconds` is 30, so the
- * expansion timeout can never fire and a slow-expanding view produces only
- * that. If upstream changes the string this degrades to the raw message rather
- * than losing it.
- */
-export function explainRenderFailure(logText: string): string | null {
-  if (!logText.includes("Did not render")) return null;
-  return "This preview took longer than 10s to lay out — usually an unbounded List.";
-}
-
-/**
- * The sentence for a render that succeeded and exported nothing.
- *
- * **A passing test suite is not evidence that a single image exists.** Upstream's
- * export path ends in `guard case .success(let image) = result.image else
- * { return }`, so a preview that fails to render is dropped without failing its
- * test. Measured against SnapshotPreviews 0.18.0 with a test target that had no
- * host application: the manifest listed three previews, all three tests passed
- * in 0.000 seconds each, `** TEST SUCCEEDED **`, and the export directory stayed
- * empty. Every render had failed with `UISceneErrorDomain Code=101`.
- *
- * A run that finds N previews and produces none of them is the silent-empty
- * state this plugin exists to prevent, so it is a failure with a cause named —
- * not an `ok` with a soft sentence about there being nothing to compare yet.
- */
-export function explainEmptyRender(expectedCount: number): string {
-  const previews = expectedCount === 1 ? "1 preview" : `${expectedCount} previews`;
-  return (
-    `The render pass reported success and exported nothing: ${previews} found, 0 rendered.\n\n` +
-    `The usual cause is a test target with no host application. SnapshotPreviews renders through a real window, ` +
-    `so a target that runs without an app fails every render — and still reports its tests as passing. ` +
-    `Set a Host Application on the snapshot test target, then run this again.`
-  );
-}
-
-/** The sentence for a `.xctestrun` that carries no test target at all. */
-export function explainNoTestAction(scheme: string): string {
-  return (
-    `The scheme ${scheme} built, but it has no test action — so there is nothing to render previews with.\n\n` +
-    `Pick a scheme that runs your snapshot tests (the setting is "scheme"), or add the snapshot test target ` +
-    `to this scheme's Test action in Xcode.`
-  );
 }
 
 /**
@@ -387,23 +337,6 @@ async function runStillsInner(input: StillsRunInput): Promise<StillsRunResult> {
     error,
     bytesTotal: imported.bytes,
   };
-}
-
-const MANIFEST_FILENAMES = new Set(["Package.swift", "project.yml", "project.yaml", "Project.swift"]);
-
-export function dirOf(target: BuildTarget): string {
-  // A workspace, project, or manifest file names a file inside the build root;
-  // a bare directory path (such as a package directory) already is the root.
-  const parts = target.projectRelPath.split("/");
-  const last = parts.at(-1) ?? "";
-  if (
-    target.shape === "xcworkspace" ||
-    target.shape === "xcodeproj" ||
-    MANIFEST_FILENAMES.has(last)
-  ) {
-    return parts.slice(0, -1).join("/");
-  }
-  return target.projectRelPath;
 }
 
 export interface ImportInput {

@@ -40,6 +40,7 @@ function devices(over: Partial<DeviceList> = {}): DeviceList {
     installedPlatforms: ["iOS", "iPadOS"],
     machine: null,
     otherMachines: [],
+    remoteMachines: [],
     error: null,
     ...over,
   };

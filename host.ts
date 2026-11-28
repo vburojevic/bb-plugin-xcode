@@ -17,6 +17,7 @@ import {
 
 import { hostContract, hostSignals, type HostSignals } from "./src/host/contract";
 import { HostBuilds, type HostBuildsDeps, type WorkerHooks } from "./src/host/builds";
+import { HostSim, type HostSimDeps } from "./src/host/sim";
 import { HostWatch, type HostWatchDeps } from "./src/host/watch";
 
 type HostContext = ExperimentalHostRpcContext<HostSignals>;
@@ -40,11 +41,15 @@ function hooksFor(context: HostContext): WorkerHooks {
  * thing the checkout boundary does not cover.
  */
 export function createHostEntry(
-  options: Omit<HostBuildsDeps, "dataDir"> & { watch?: Omit<HostWatchDeps, "dataDir"> } = {},
+  options: Omit<HostBuildsDeps, "dataDir"> & {
+    watch?: Omit<HostWatchDeps, "dataDir">;
+    sim?: Omit<HostSimDeps, "dataDir">;
+  } = {},
 ) {
-  const { watch: watchOptions, ...buildOptions } = options;
+  const { watch: watchOptions, sim: simOptions, ...buildOptions } = options;
   let builds: HostBuilds | null = null;
   let watch: HostWatch | null = null;
+  let sim: HostSim | null = null;
   /** One manager per worker; the data dir is the same for every call. */
   const buildsFor = (context: HostContext): HostBuilds =>
     (builds ??= new HostBuilds({ ...buildOptions, dataDir: context.experimental_paths.dataDir }));
@@ -53,6 +58,11 @@ export function createHostEntry(
       findTool: buildOptions.findTool,
       xcresult: buildOptions.xcresult,
       ...watchOptions,
+      dataDir: context.experimental_paths.dataDir,
+    }));
+  const simFor = (context: HostContext): HostSim =>
+    (sim ??= new HostSim({
+      ...simOptions,
       dataDir: context.experimental_paths.dataDir,
     }));
   const now = buildOptions.now ?? Date.now;
@@ -74,11 +84,19 @@ export function createHostEntry(
       readManifests: (input, context) => watchFor(context).readManifests(input, context.signal),
       inspectBundles: (input, context) => watchFor(context).inspectBundles(input, context.signal),
       summarizeBundle: ({ path }, context) => watchFor(context).summarizeBundle(path, context.signal),
+      simDevices: (_input, context) => simFor(context).devices(context.signal),
+      simBoot: ({ udid }, context) => simFor(context).boot(udid, context.signal),
+      simShutdown: ({ udid }, context) => simFor(context).shutdown(udid, context.signal),
+      simCapture: ({ udid, maxEdge }, context) => simFor(context).capture(udid, maxEdge, context.signal),
+      stillsStart: (input, context) => simFor(context).stillsStart(input, context.signal),
+      stillsReadFrames: (input, context) => simFor(context).stillsReadFrames(input, context.signal),
+      stillsCleanup: ({ runId }, context) => simFor(context).stillsCleanup(runId),
     },
     // Stops watching only. Builds carry on through a worker stop by design.
     dispose: async () => {
       const current = builds;
       builds = null;
+      sim = null;
       await current?.dispose();
     },
   });

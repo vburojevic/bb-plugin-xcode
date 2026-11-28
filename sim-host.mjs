@@ -73,6 +73,9 @@ const ALLOW = [
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/health$`) },
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/ax$`) },
   { method: "GET", pattern: new RegExp(`^/helper/${UDID}/foreground$`) },
+  { method: "GET", pattern: new RegExp(`^/helper/${UDID}/recording$`) },
+  { method: "POST", pattern: new RegExp(`^/helper/${UDID}/recording/start$`) },
+  { method: "POST", pattern: new RegExp(`^/helper/${UDID}/recording/stop$`) },
 ];
 
 const WS_ALLOW = new RegExp(`^/helper/${UDID}/ws$`);
@@ -96,6 +99,7 @@ const PIXEL_ROUTE = new RegExp(`^/helper/(${UDID})/stream\\.(mjpeg|avcc)$`);
 const AVCC_ROUTE = new RegExp(`^/helper/(${UDID})/stream\\.avcc$`);
 const STREAM_STATUS_ROUTE = new RegExp(`^/helper/(${UDID})/stream-status$`);
 const SNAPSHOT_ROUTE = new RegExp(`^/helper/(${UDID})/snapshot\\.jpg$`);
+const RECORDING_ROUTE = new RegExp(`^/helper/(${UDID})/recording(?:/(start|stop))?$`);
 
 export function isStreamRoute(path) {
   return STREAM_ONLY.test(path);
@@ -434,7 +438,8 @@ export function createFilteredServer(
     }
     const status = STREAM_STATUS_ROUTE.exec(path);
     const snapshot = SNAPSHOT_ROUTE.exec(path);
-    const masterOnly = status !== null || snapshot !== null;
+    const recording = RECORDING_ROUTE.exec(path);
+    const masterOnly = status !== null || snapshot !== null || recording !== null;
     const authorized = masterOnly
       ? secretMatches(headerSecret(req), secret)
       : authorize({

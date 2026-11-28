@@ -23,6 +23,7 @@ import { FilmStrip } from "./FilmStrip";
 import { Onboarding } from "./Onboarding";
 import { Doctor } from "./Doctor";
 import { useLive } from "./useLive";
+import { runStartRecording, runStopRecording } from "./live-actions";
 import { isOnboarded, useStills } from "./useStills";
 import { PANEL_PATH } from "./route";
 import type { Step } from "../../src/sim/steps.js";
@@ -102,6 +103,7 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
           <ControlBar
             state={live.state}
             busy={busy}
+            recording={live.recording}
             onStep={onStep}
             onCapture={() => {
               setBusy(true);
@@ -112,6 +114,8 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
                 })
                 .finally(() => setBusy(false));
             }}
+            onStartRecording={() => runStartRecording(live, setBusy)}
+            onStopRecording={() => runStopRecording(live, setBusy)}
             shutdownEnds={null}
             onShutdown={() => {
               const udid = live.state?.device?.udid;
@@ -169,11 +173,12 @@ function StillsRoute({ subPath, go }: { subPath: string; go: (next: string) => v
   return (
     <StillsPanel
       summary={stills.summary}
-      isOnboarded={isOnboarded(stills.plan)}
+      isOnboarded={isOnboarded(stills.plan) || stills.summary?.lookId != null}
       onboarding={
         <Onboarding
           plan={stills.plan}
           busy={busy}
+          onRun={() => void guard(stills.run())}
           onApply={async () => {
             const result = await guard(stills.applyOnboarding());
             return result?.written ?? null;

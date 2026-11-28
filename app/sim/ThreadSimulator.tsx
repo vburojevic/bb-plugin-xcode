@@ -20,6 +20,12 @@ import { DevicePicker } from "./DevicePicker";
 import { PANEL_PATH } from "./route";
 import { LivePanel } from "./LivePanel";
 import { ControlBar } from "./ControlBar";
+import {
+  runRemoteBoot,
+  runRemoteCapture,
+  runStartRecording,
+  runStopRecording,
+} from "./live-actions";
 import { useLive } from "./useLive";
 import type { rpcContract } from "../../src/sim/contract.js";
 import type { Step } from "../../src/sim/steps.js";
@@ -119,11 +125,13 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
           ) : null}
         </div>
 
-        {(live.devices?.devices.length ?? 0) > 0 ? (
+        {(live.devices?.devices.length ?? 0) > 0 || (live.devices?.remoteMachines?.length ?? 0) > 0 ? (
           <DevicePicker
             devices={live.devices}
             liveUdid={current?.udid ?? null}
             onPick={switchTo}
+            onRemoteCapture={(hostId, udid) => runRemoteCapture(live, hostId, udid)}
+            onRemoteBoot={(hostId, udid) => runRemoteBoot(live, hostId, udid)}
             label="Change"
           />
         ) : null}
@@ -153,6 +161,7 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
             <ControlBar
               state={live.state}
               busy={busy}
+              recording={live.recording}
               onStep={onStep}
               onCapture={() => {
                 setBusy(true);
@@ -163,6 +172,8 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
                   })
                   .finally(() => setBusy(false));
               }}
+              onStartRecording={() => runStartRecording(live, setBusy)}
+              onStopRecording={() => runStopRecording(live, setBusy)}
               shutdownEnds={null}
               onShutdown={() => {
                 const udid = live.state?.device?.udid;

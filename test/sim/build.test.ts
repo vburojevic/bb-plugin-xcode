@@ -35,11 +35,18 @@ describe.skipIf(!built)("dist/server.js", () => {
       expect(bundle, marker).not.toContain(marker);
     }
 
-    // The literal specifiers are expected: `preflight.ts` resolves them and
-    // `sim-host.mjs` is spawned by path.
+    // The literal specifiers are expected: `preflight.ts` resolves them,
+    // `sim-host-client.ts` reads `x-serve-sim-recording`, and `sim-host.mjs` is
+    // spawned by path.
     const hits = [...bundle.matchAll(/serve-sim[^"',) ]*/g)].map((match) => match[0]);
     expect(new Set(hits)).toEqual(
-      new Set(["serve-sim", "serve-sim/middleware", "serve-sim/dist/native/", "serve-sim-native.node"]),
+      new Set([
+        "serve-sim",
+        "serve-sim/middleware",
+        "serve-sim/dist/native/",
+        "serve-sim-native.node",
+        "serve-sim-recording",
+      ]),
     );
   });
 

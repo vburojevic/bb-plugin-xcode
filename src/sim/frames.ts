@@ -100,6 +100,8 @@ export interface LookMeta {
   checkoutPath?: string;
   /** A frame identity that was captured while this bundle was in front. */
   foregroundBundleId?: string;
+  /** Display name of the remote enrolled Mac when captured or rendered via `bb.host`. */
+  machineName?: string;
 }
 
 export function parseLookMeta(json: string | null | undefined): LookMeta {
@@ -132,6 +134,8 @@ export function parseLookMeta(json: string | null | undefined): LookMeta {
   if (typeof record.resultBundleRelPath === "string") meta.resultBundleRelPath = record.resultBundleRelPath;
   if (typeof record.checkoutPath === "string") meta.checkoutPath = record.checkoutPath;
   if (typeof record.foregroundBundleId === "string") meta.foregroundBundleId = record.foregroundBundleId;
+  if (typeof record.machineName === "string") meta.machineName = record.machineName;
+  else if (typeof record.remoteHost === "string") meta.machineName = record.remoteHost;
   return meta;
 }
 
@@ -318,6 +322,13 @@ export interface LookPatch {
   manifestRan?: boolean;
   bytesTotal?: number;
   error?: string | null;
+  commitSha?: string | null;
+  branch?: string | null;
+  deviceKey?: string;
+  deviceUdid?: string | null;
+  deviceName?: string | null;
+  osVersion?: string | null;
+  scale?: number | null;
 }
 
 export function updateLook(db: Db, lookId: string, patch: LookPatch): void {
@@ -334,6 +345,13 @@ export function updateLook(db: Db, lookId: string, patch: LookPatch): void {
   if (patch.manifestRan !== undefined) assign("manifest_ran", "manifestRan", patch.manifestRan ? 1 : 0);
   if (patch.bytesTotal !== undefined) assign("bytes_total", "bytesTotal", patch.bytesTotal);
   if (patch.error !== undefined) assign("error", "error", patch.error);
+  if (patch.commitSha !== undefined) assign("commit_sha", "commitSha", patch.commitSha);
+  if (patch.branch !== undefined) assign("branch", "branch", patch.branch);
+  if (patch.deviceKey !== undefined) assign("device_key", "deviceKey", patch.deviceKey);
+  if (patch.deviceUdid !== undefined) assign("device_udid", "deviceUdid", patch.deviceUdid);
+  if (patch.deviceName !== undefined) assign("device_name", "deviceName", patch.deviceName);
+  if (patch.osVersion !== undefined) assign("os_version", "osVersion", patch.osVersion);
+  if (patch.scale !== undefined) assign("scale", "scale", patch.scale);
   if (sets.length === 0) return;
   db.prepare(`UPDATE looks SET ${sets.join(", ")} WHERE id = @id`).run(params);
 }
@@ -601,6 +619,39 @@ export function recentCaptures(db: Db, scopeKey: string, deviceUdid: string, lim
        ORDER BY f.captured_at DESC LIMIT ?`,
     )
     .all(scopeKey, deviceUdid, limit) as FrameRow[];
+  return rows.map(toFrame);
+}
+
+/**
+ * The last N captures for the panel's Frames strip: captures from the currently
+ * watched local simulator plus any remote-Mac captures in the same scope.
+ */
+export function recentScopeCaptures(
+  db: Db,
+  scopeKey: string,
+  localDeviceUdid: string | null,
+  limit: number,
+): Frame[] {
+  const rows =
+    localDeviceUdid === null
+      ? (db
+          .prepare(
+            `SELECT f.* FROM frames f
+             JOIN looks l ON l.id = f.look_id
+             WHERE f.source = 'capture' AND l.scope_key = ?
+               AND json_extract(l.meta_json, '$.machineName') IS NOT NULL
+             ORDER BY f.captured_at DESC LIMIT ?`,
+          )
+          .all(scopeKey, limit) as FrameRow[])
+      : (db
+          .prepare(
+            `SELECT f.* FROM frames f
+             JOIN looks l ON l.id = f.look_id
+             WHERE f.source = 'capture' AND l.scope_key = ?
+               AND (l.device_udid = ? OR json_extract(l.meta_json, '$.machineName') IS NOT NULL)
+             ORDER BY f.captured_at DESC LIMIT ?`,
+          )
+          .all(scopeKey, localDeviceUdid, limit) as FrameRow[]);
   return rows.map(toFrame);
 }
 

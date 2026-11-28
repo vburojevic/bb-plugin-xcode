@@ -19,8 +19,10 @@ const PRODUCTION_FILES = [
   ...sourceFiles(join(ROOT, "src")),
   ...sourceFiles(join(ROOT, "app")),
   join(ROOT, "app.tsx"),
+  join(ROOT, "host.ts"),
   join(ROOT, "server.ts"),
   join(ROOT, "sim-host.mjs"),
+  join(ROOT, "sim-host-stream.mjs"),
 ];
 
 describe("the private-only transport source invariant", () => {

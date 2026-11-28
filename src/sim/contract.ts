@@ -13,6 +13,7 @@
  */
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { simUdidSchema } from "../host/contract.js";
 import { stepSchema } from "./steps.js";
 
 export const probeSchema = z
@@ -64,6 +65,30 @@ export const liveDeviceSchema = z
   .object({ udid: z.string(), name: z.string(), osVersion: z.string() })
   .strict();
 
+export const remoteSimDeviceSchema = z
+  .object({
+    udid: simUdidSchema,
+    name: z.string(),
+    state: z.string(),
+    osVersion: z.string(),
+    platform: z.string(),
+    family: z.string(),
+    isAvailable: z.boolean(),
+    lastBootedAt: z.number().nullable(),
+  })
+  .strict();
+
+export const remoteMachineDevicesSchema = z
+  .object({
+    hostId: z.string(),
+    name: z.string(),
+    online: z.boolean(),
+    devices: z.array(remoteSimDeviceSchema),
+    bootedUdids: z.array(z.string()),
+    error: z.string().nullable(),
+  })
+  .strict();
+
 export const devicesSchema = z
   .object({
     devices: z.array(deviceSchema),
@@ -71,16 +96,11 @@ export const devicesSchema = z
     suggested: liveDeviceSchema.nullable(),
     hasDrivableRuntime: z.boolean(),
     installedPlatforms: z.array(z.string()),
-    /**
-     * Where these simulators live, and every other enrolled machine.
-     *
-     * Simulators run on the machine that runs the bb server; the plugin has
-     * no remote-execution or tunnelling path to another Mac's CoreSimulator
-     * (see SECURITY.md), so other machines are *named* rather than offered —
-     * an honest disabled row beats a picker that pretends.
-     */
+    /** Where these local simulators live, plus every other enrolled machine. */
     machine: z.string().nullable(),
     otherMachines: z.array(z.string()),
+    /** Simulators discovered on enrolled remote Macs over authenticated `bb.host` RPC. */
+    remoteMachines: z.array(remoteMachineDevicesSchema),
     /** A failed `simctl list` is never "no devices exist". */
     error: z.string().nullable(),
   })
@@ -330,6 +350,30 @@ export const onboardPlanSchema = z
 
 const scopeHintId = z.string().max(200).nullable().optional();
 
+export const savedRecordingSchema = z
+  .object({
+    id: z.string(),
+    udid: z.string(),
+    deviceName: z.string(),
+    bytes: z.number(),
+    startedAt: z.number(),
+    endedAt: z.number(),
+    durationMs: z.number(),
+    filename: z.string(),
+    downloadUrl: z.string(),
+  })
+  .strict();
+
+export const recordingStateSchema = z
+  .object({
+    recording: z.boolean(),
+    udid: z.string().nullable(),
+    deviceName: z.string().nullable(),
+    startedAt: z.number().nullable(),
+    last: savedRecordingSchema.nullable(),
+  })
+  .strict();
+
 export const rpcContract = defineRpcContract({
   doctor: {
     input: z
@@ -421,6 +465,78 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: z.object({ frames: z.array(frameSchema) }).strict(),
+  },
+  /** Current MP4 screen recording status and most recent finalized clip. */
+  liveRecordStatus: {
+    input: z.null(),
+    output: recordingStateSchema,
+  },
+  /** Start recording the live simulator screen to MP4 via serve-sim's native AVAssetWriter. */
+  liveRecordStart: {
+    input: z
+      .object({
+        codec: z.enum(["h264", "hevc"]).optional(),
+        fps: z.number().int().min(1).max(120).optional(),
+        threadId: scopeHintId,
+      })
+      .strict(),
+    output: z
+      .object({
+        recording: z.boolean(),
+        udid: z.string(),
+        deviceName: z.string(),
+        startedAt: z.number(),
+      })
+      .strict(),
+  },
+  /** Stop the active MP4 recording and return its download URL and metadata. */
+  liveRecordStop: {
+    input: z.union([
+      z.null(),
+      z
+        .object({
+          threadId: scopeHintId,
+        })
+        .strict(),
+    ]),
+    output: savedRecordingSchema,
+  },
+  /** Boot a simulator on an enrolled remote Mac over `bb.host` (requires confirmation). */
+  remoteSimBoot: {
+    input: z
+      .object({
+        hostId: z.string().min(1).max(200),
+        udid: simUdidSchema,
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }).strict(),
+  },
+  /** Shut down a simulator on an enrolled remote Mac over `bb.host` (requires confirmation). */
+  remoteSimShutdown: {
+    input: z
+      .object({
+        hostId: z.string().min(1).max(200),
+        udid: simUdidSchema,
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }).strict(),
+  },
+  /** Capture a bounded JPEG screenshot from a booted simulator on an enrolled remote Mac. */
+  remoteSimCapture: {
+    input: z
+      .object({
+        hostId: z.string().min(1).max(200),
+        udid: simUdidSchema,
+        label: z.string().max(120).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
+    output: z.object({ frame: frameSchema, summary: z.string() }).strict(),
   },
   /** Enqueue a render. Returns immediately with the look id. */
   stillsRun: {
