@@ -14,7 +14,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { Engine } from "../src/engine";
 import { RANK, type Run } from "../src/model";
 import { MIGRATIONS, Store, type Db } from "../src/store";
-import { REPLAY_WINDOW_MS, ThreadSync } from "../src/thread-sync";
+import { MAX_PAGES, PAGE_SIZE, REPLAY_WINDOW_MS, ThreadSync } from "../src/thread-sync";
 import type { ThreadEventLike } from "../src/thread-outcome";
 
 const NOW = 1_700_000_000_000;
@@ -115,6 +115,8 @@ interface Harness {
   sync: ThreadSync;
   /** Sequence numbers each `listEvents` call started after. */
   reads: Array<string | undefined>;
+  /** `limit` strings passed to each `listEvents` call. */
+  limits: string[];
   kv: Map<string, unknown>;
   setHistory(events: ThreadEventLike[]): void;
 }
@@ -128,14 +130,22 @@ function harness(now = NOW + 60_000): Harness {
   });
   let history: ThreadEventLike[] = [];
   const reads: Array<string | undefined> = [];
+  const limits: string[] = [];
   const kv = new Map<string, unknown>();
 
   const sync = new ThreadSync({
     engine,
-    async listEvents({ afterSeq }) {
+    async listEvents({ afterSeq, limit }) {
       reads.push(afterSeq);
+      limits.push(limit);
+      const parsedLimit = Number(limit);
+      if (!Number.isFinite(parsedLimit) || parsedLimit > 100) {
+        throw new Error("HTTP 400: Thread event limit cannot exceed 100");
+      }
       const from = afterSeq === undefined ? -1 : Number(afterSeq);
-      return history.filter((event) => event.seq > from);
+      return history
+        .filter((event) => event.seq > from)
+        .slice(0, parsedLimit);
     },
     async kvGet<T>(key: string): Promise<T | undefined> {
       return kv.get(key) as T | undefined;
@@ -153,6 +163,7 @@ function harness(now = NOW + 60_000): Harness {
     store,
     sync,
     reads,
+    limits,
     kv,
     setHistory: (events) => {
       history = events;
@@ -265,5 +276,128 @@ describe("ThreadSync", () => {
 
     expect(h.kv.get("thread-cursors")).toEqual({ [THREAD]: "2" });
     expect(h.kv.get("processed-thread-tasks")).toEqual(["task_1"]);
+  });
+
+  it("requests pages within the API's 100-event cap and folds outcomes spanning multiple pages", async () => {
+    expect(PAGE_SIZE).toBe(100);
+    h.store.insertRun(buildRun());
+
+    // 250 events: launcher on page 1 (seq 20), completion on page 3 (seq 240).
+    const events: ThreadEventLike[] = [];
+    for (let seq = 1; seq <= 250; seq += 1) {
+      if (seq === 20) events.push(startEvent(seq, "call_cross", NOW - 1_000));
+      else if (seq === 240)
+        events.push(completedEvent(seq, "task_cross", "call_cross", NOW + 40_000));
+      else events.push(noise(seq, NOW));
+    }
+    h.setHistory(events);
+
+    await h.sync.reconcile(THREAD);
+
+    expect(h.limits).toEqual(["100", "100", "100"]);
+    expect(h.reads).toEqual([undefined, "100", "200"]);
+    expect(h.store.getRun("r:1:1")!.status).toBe("passed");
+    expect(h.kv.get("thread-cursors")).toEqual({ [THREAD]: "250" });
+  });
+
+  it("terminates cleanly when total events are an exact multiple of PAGE_SIZE", async () => {
+    const events: ThreadEventLike[] = [];
+    for (let seq = 1; seq <= PAGE_SIZE * 2; seq += 1) {
+      events.push(noise(seq, NOW));
+    }
+    h.setHistory(events);
+
+    await h.sync.reconcile(THREAD);
+
+    expect(h.reads).toEqual([undefined, "100", "200"]);
+    expect(h.kv.get("thread-cursors")).toEqual({ [THREAD]: "200" });
+  });
+
+  it("stops paging if an API returns a non-advancing page instead of looping to MAX_PAGES", async () => {
+    const store = makeStore();
+    const engine = new Engine(store, {
+      projectFor: () => null,
+      threadFor: () => THREAD,
+      log: () => undefined,
+    });
+    const stuckPage = Array.from({ length: PAGE_SIZE }, (_, i) =>
+      noise(i + 1, NOW),
+    );
+    let calls = 0;
+    const sync = new ThreadSync({
+      engine,
+      async listEvents() {
+        calls += 1;
+        return stuckPage;
+      },
+      async kvGet() {
+        return undefined;
+      },
+      async kvSet() {},
+      log: () => undefined,
+      isDisposed: () => false,
+      onChanged: () => undefined,
+      now: () => NOW + 60_000,
+    });
+
+    await sync.reconcile(THREAD);
+    expect(calls).toBe(2);
+    expect(calls).toBeLessThan(MAX_PAGES);
+  });
+
+  it("caps a single reconciliation pass at MAX_PAGES", async () => {
+    const events = Array.from(
+      { length: PAGE_SIZE * (MAX_PAGES + 5) },
+      (_, i) => noise(i + 1, NOW),
+    );
+    h.setHistory(events);
+
+    await h.sync.reconcile(THREAD);
+    expect(h.reads).toHaveLength(MAX_PAGES);
+    expect(h.kv.get("thread-cursors")).toEqual({
+      [THREAD]: String(PAGE_SIZE * MAX_PAGES),
+    });
+  });
+
+  it("does not regress the saved cursor when page 0 returns stale or non-finite sequence numbers", async () => {
+    const store = makeStore();
+    const engine = new Engine(store, {
+      projectFor: () => null,
+      threadFor: () => THREAD,
+      log: () => undefined,
+    });
+    const kv = new Map<string, unknown>([["thread-cursors", { [THREAD]: "50" }]]);
+    let mode: "stale" | "nan" = "stale";
+    let calls = 0;
+
+    const sync = new ThreadSync({
+      engine,
+      async listEvents() {
+        calls += 1;
+        if (mode === "stale") {
+          return [noise(10, NOW), noise(25, NOW)];
+        }
+        return [{ ...noise(60, NOW), seq: Number.NaN }];
+      },
+      async kvGet<T>(key: string) {
+        return kv.get(key) as T | undefined;
+      },
+      async kvSet(key: string, value: unknown) {
+        kv.set(key, value);
+      },
+      log: () => undefined,
+      isDisposed: () => false,
+      onChanged: () => undefined,
+      now: () => NOW + 60_000,
+    });
+
+    await sync.reconcile(THREAD);
+    expect(calls).toBe(1);
+    expect(kv.get("thread-cursors")).toEqual({ [THREAD]: "50" });
+
+    mode = "nan";
+    await sync.reconcile(THREAD);
+    expect(calls).toBe(2);
+    expect(kv.get("thread-cursors")).toEqual({ [THREAD]: "50" });
   });
 });

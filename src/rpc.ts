@@ -56,6 +56,8 @@ export interface RpcDeps {
   rescan(): void;
   publishSoon(): void;
   detach(work: () => Promise<unknown>): void;
+  /** Non-blocking on-demand simulator refresh when the panel asks for overview. */
+  refreshSimulators?(): void;
   /** Whether threads should show live build rows above the composer. */
   showThreadActivity(): boolean;
   /** Cached primary host id for local `experimental_FileLink` targets. */
@@ -122,6 +124,7 @@ export function createRpcHandlers(deps: RpcDeps) {
       }
       const shim = shimPaths(deps.dataDir);
       const installed = deps.shimInstalledCached();
+      deps.refreshSimulators?.();
       const runs = store.listRuns(query);
       return {
         runs: runs.map((run) => dto.toDto(run)),

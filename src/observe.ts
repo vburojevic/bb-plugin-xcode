@@ -69,8 +69,8 @@ export async function readRootWorkspace(root: string): Promise<string | null> {
 
 export interface ObserverDeps {
   /** `ps` output in the shape `parsePsOutput` expects. */
-  ps?: () => Promise<string>;
-  cwdOf?: (pid: number) => Promise<string | null>;
+  ps?: (signal?: AbortSignal) => Promise<string>;
+  cwdOf?: (pid: number, signal?: AbortSignal) => Promise<string | null>;
   gitOf?: (dir: string) => Promise<GitInfo | null>;
   workspaceOf?: (root: string) => Promise<string | null>;
   /** Xcode.app's actions in progress, from DerivedData. */
@@ -80,12 +80,12 @@ export interface ObserverDeps {
 /**
  * Snapshots of one machine's Xcode builds, with the context that machine
  * alone can supply: each build's working directory, its git branch and
- * worktree, and — when nothing else names it — the workspace its DerivedData
+ * worktree, and when nothing else names it, the workspace its DerivedData
  * root belongs to. Caches live as long as the observer.
  */
 export class ProcessObserver {
-  private readonly ps: () => Promise<string>;
-  private readonly cwdOf: (pid: number) => Promise<string | null>;
+  private readonly ps: (signal?: AbortSignal) => Promise<string>;
+  private readonly cwdOf: (pid: number, signal?: AbortSignal) => Promise<string | null>;
   private readonly gitOf: (dir: string) => Promise<GitInfo | null>;
   private readonly workspaceOf: (root: string) => Promise<string | null>;
   private readonly actions: XcodeActionSource;
@@ -122,8 +122,9 @@ export class ProcessObserver {
    * data", never "no builds": a caller must not end runs on it.
    */
   async snapshot(now: number, signal?: AbortSignal): Promise<LiveActivity[] | null> {
-    const stdout = await this.ps();
-    if (!stdout.trim()) return null;
+    if (signal?.aborted) return null;
+    const stdout = await this.ps(signal);
+    if (signal?.aborted || !stdout.trim()) return null;
 
     const procs = parsePsOutput(stdout, now);
     const activities = findRootActivities(procs);
@@ -134,14 +135,15 @@ export class ProcessObserver {
     for (const activity of activities) {
       if (signal?.aborted) return null;
       cwdLookedUp.add(activity.pid);
-      activity.cwd = await this.cwdFor(activity.pid);
+      activity.cwd = await this.cwdFor(activity.pid, signal);
     }
+    if (signal?.aborted) return null;
     await this.addXcodeActions(procs, activities, now);
     for (const activity of activities) {
       if (signal?.aborted) return null;
       if (!cwdLookedUp.has(activity.pid)) {
         cwdLookedUp.add(activity.pid);
-        activity.cwd = await this.cwdFor(activity.pid);
+        activity.cwd = await this.cwdFor(activity.pid, signal);
       }
       resolveActivityPaths(activity);
       if (activity.container === null) {
@@ -165,11 +167,11 @@ export class ProcessObserver {
     return this.present;
   }
 
-  private async cwdFor(pid: number): Promise<string | null> {
+  private async cwdFor(pid: number, signal?: AbortSignal): Promise<string | null> {
     const cached = this.cwdCache.get(pid);
     if (cached !== undefined) return cached;
-    const cwd = await this.cwdOf(pid);
-    if (cwd !== null) this.cwdCache.set(pid, cwd);
+    const cwd = await this.cwdOf(pid, signal);
+    if (cwd !== null && !signal?.aborted) this.cwdCache.set(pid, cwd);
     return cwd;
   }
 

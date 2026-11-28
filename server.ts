@@ -24,6 +24,7 @@ import { DtoMapper } from "./src/dto";
 import { Engine } from "./src/engine";
 import { VERDICT_STATUSES, type Run } from "./src/model";
 import { createRpcHandlers } from "./src/rpc";
+import { ProbeCadence, runProbeIteration } from "./src/probe-cadence";
 import { ScopeSync } from "./src/scope-sync";
 import type { ThreadScope } from "./src/scopes";
 import { pruneShimBundles, isShimInstalled } from "./src/shim";
@@ -40,14 +41,6 @@ import { ThreadSync } from "./src/thread-sync";
 import { AGENT_INSTRUCTIONS, createTools } from "./src/tools";
 import type { BuildPhase } from "./src/types";
 import type { WrappedDeps } from "./src/wrapped";
-
-/**
- * Share of wall-clock the process probe may consume. A tick costing 40s is
- * followed by an 80s pause, so the probe never exceeds a third of one core's
- * worth of the machine's attention no matter how slow `ps` becomes.
- */
-const PROBE_DUTY_FACTOR = 2;
-const PROBE_MAX_SLEEP_MS = 60_000;
 
 /** Coalescing window for state-change publishes. */
 const PUBLISH_THROTTLE_MS = 300;
@@ -70,6 +63,10 @@ const DISCOVER_EVERY_MS = 10 * 60_000;
 const HOST_ID_RETRY_MS = 30_000;
 
 const OPPORTUNISTIC_PRUNE_MS = 6 * 3_600_000;
+/** Lightweight non-blocking WAL checkpoint cadence so the WAL stays bounded. */
+const WAL_CHECKPOINT_INTERVAL_MS = 15 * 60_000;
+/** Shorter retention window for `unknown`/`ended` noise rows (toolchain lookups). */
+const NOISE_RETENTION_DAYS = 7;
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
@@ -537,7 +534,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     if (!disposed && resolved !== null) publishSoon();
   });
   detach(async () => {
-    const available = await collector.isXcodeAvailable();
+    const available = await collector.isXcodeAvailable(detachRuns.signal);
     if (disposed) return;
     if (!available) publishSoon();
   });
@@ -725,6 +722,18 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       rescan: runRescan,
       publishSoon,
       detach: (work) => detach(work),
+      refreshSimulators: () => {
+        detach(async () => {
+          if (
+            await collector.refreshSimulators(Date.now(), {
+              busy: true,
+              signal: detachRuns.signal,
+            })
+          ) {
+            publishSoon();
+          }
+        });
+      },
       showThreadActivity: () => current.showThreadActivity,
       serverHostIdSync: () => serverHostId,
     }),
@@ -784,106 +793,54 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   bb.background.service("probe", {
     async start(signal) {
-      await collector.isXcodeAvailable().catch(() => false);
-      await collector.fullScan(Date.now(), signal).catch((error: unknown) => {
+      const loopSignal = AbortSignal.any([signal, detachRuns.signal]);
+      await collector.isXcodeAvailable(loopSignal).catch(() => false);
+      await collector.fullScan(Date.now(), loopSignal).catch((error: unknown) => {
         log.warn(`initial scan failed: ${String(error)}`);
       });
-      if (signal.aborted) return;
+      if (loopSignal.aborted) return;
       publishSoon();
 
-      let sinceSweep = 0;
+      const cadence = new ProbeCadence();
       let lastDiscoverAt = Date.now();
       // The moment a run leaves `running`, sweep soon after: the log store and
       // shim bundle land within a couple of seconds of process exit.
-      let pendingVerdicts = false;
+      const state = { sinceSweep: 0, pendingVerdicts: false };
 
-      let failures = 0;
-      let backedOff = false;
-      while (!signal.aborted) {
-        const tickStartedAt = Date.now();
-        let probeElapsed = 0;
-        try {
-          const changed = await collector.probeTick(Date.now(), signal);
-          // Measure duty-cycle backoff strictly on `probeTick`, never on the
-          // sweep/bundle-parse step below, so a slow `xcresulttool` parse does
-          // not push the process probe to a 60s sleep.
-          probeElapsed = Date.now() - tickStartedAt;
-          // A sweep can run for a minute; without these re-checks a reload
-          // mid-sweep lets the publish below fire on a disposed handle.
-          if (signal.aborted) break;
-          if (changed) publishSoon();
-
-          const open = engine.hasOpenRuns();
-          sinceSweep += current.scanIntervalMs;
-          const due = pendingVerdicts
-            ? sinceSweep >= 4_000
-            : sinceSweep >= 30_000;
-          if (due) {
-            sinceSweep = 0;
-            const now = Date.now();
-            const needsDiscover = now - lastDiscoverAt >= DISCOVER_EVERY_MS;
-            const swept = needsDiscover
-              ? await collector.fullScan(now, signal)
-              : await collector.sweepOnly(now, signal);
-            if (needsDiscover) lastDiscoverAt = now;
-            if (signal.aborted) break;
-            if (swept) publishSoon();
-            pendingVerdicts = engine.hasOpenRuns();
-          } else if (open) {
-            pendingVerdicts = true;
-          }
-          // Opportunistic retention: the 04:23 cron only fires if bb happens
-          // to be awake then, which on this machine it never was — the db held
-          // fourteen MONTHS of runs against a 30-day retention setting. The
-          // probe loop is already background work, so piggyback on it.
-          if (Date.now() - lastPruneAt > OPPORTUNISTIC_PRUNE_MS) {
-            lastPruneAt = Date.now();
-            detach(runPrune, (error) =>
-              log.warn(`opportunistic prune failed: ${String(error)}`),
-            );
-          }
-          failures = 0;
-        } catch (error: unknown) {
-          probeElapsed = Date.now() - tickStartedAt;
-          failures = Math.min(failures + 1, 5);
-          log.warn(`probe tick failed: ${String(error)}`);
-        }
-        /**
-         * Sleep proportionally to what the probe tick just cost.
-         *
-         * The old rule backed off only on thrown errors, so a tick that
-         * SUCCEEDED slowly reset the counter and slept the flat 2s interval.
-         * On a machine at load average 795 — four parallel snapshot suites and
-         * a pile of orphaned simulator runtimes — a single `ps -A` took tens
-         * of seconds, so the probe ran a ~100% duty cycle against a host that
-         * could least afford it, and its own handlers were measured at 38.3s.
-         * The plugin then goes `degraded`, which deactivates its frontend and
-         * makes the activity row vanish: starved by the very builds it exists
-         * to report on.
-         *
-         * Holding the probe to a fixed share of wall-clock makes it
-         * self-limiting — the busier the machine, the quieter the plugin gets,
-         * with no threshold to tune and no health check to get wrong.
-         */
-        const cooldown =
-          failures > 0
-            ? Math.min(current.scanIntervalMs * 2 ** failures, PROBE_MAX_SLEEP_MS)
-            : Math.min(
-                Math.max(current.scanIntervalMs, probeElapsed * PROBE_DUTY_FACTOR),
-                PROBE_MAX_SLEEP_MS,
-              );
-        if (cooldown > current.scanIntervalMs && failures === 0) {
-          if (!backedOff) {
-            backedOff = true;
-            log.info(
-              `probe tick took ${probeElapsed}ms; backing off to ${cooldown}ms while the host is loaded`,
-            );
-          }
-        } else if (backedOff && failures === 0) {
-          backedOff = false;
-          log.info("probe tick back to normal cadence");
-        }
-        await sleep(cooldown, signal);
+      while (!loopSignal.aborted) {
+        const result = await runProbeIteration(
+          {
+            cadence,
+            scanIntervalMs: current.scanIntervalMs,
+            probeTick: (now, iterSignal) => collector.probeTick(now, iterSignal),
+            sweep: async (now, iterSignal) => {
+              const needsDiscover = now - lastDiscoverAt >= DISCOVER_EVERY_MS;
+              const swept = needsDiscover
+                ? await collector.fullScan(now, iterSignal)
+                : await collector.sweepOnly(now, iterSignal);
+              if (needsDiscover && !iterSignal.aborted) lastDiscoverAt = now;
+              return swept;
+            },
+            hasOpenRuns: () => engine.hasOpenRuns(),
+            publishSoon,
+            maybePrune: () => {
+              // Opportunistic retention: the 04:23 cron only fires if bb
+              // happens to be awake then, which on this machine it never was.
+              // The probe loop is already background work, so piggyback on it.
+              if (Date.now() - lastPruneAt > OPPORTUNISTIC_PRUNE_MS) {
+                lastPruneAt = Date.now();
+                detach(runPrune, (error) =>
+                  log.warn(`opportunistic prune failed: ${String(error)}`),
+                );
+              }
+            },
+            log,
+          },
+          state,
+          loopSignal,
+        );
+        if (result.aborted || loopSignal.aborted) break;
+        await sleep(result.cooldownMs, loopSignal);
       }
     },
   });
@@ -965,11 +922,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     );
     if (disposed) return;
     const cutoff = now - current.retentionDays * 86_400_000;
+    const noiseCutoff =
+      now - Math.min(current.retentionDays, NOISE_RETENTION_DAYS) * 86_400_000;
     const removed = store.prune(cutoff);
+    const noiseRemoved = store.pruneNoiseRuns(noiseCutoff);
     const orphans = store.pruneOrphans();
     // Roots were never pruned (stale ones make every sweep slower forever),
-    // and the WAL was never checkpointed — the visible "4.8MB db" was 82% WAL.
+    // and the WAL was never checkpointed (the visible "4.8MB db" was 82% WAL).
     store.pruneRoots(cutoff);
+    store.incrementalVacuum(200);
     store.checkpoint();
     await bb.storage.kv.set("last-prune-at", now);
     if (bundles.removed > 0) {
@@ -977,12 +938,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         `pruned ${bundles.removed} result bundle(s), freeing ${formatBytes(bundles.bytesFreed)} (${formatBytes(bundles.bytesRetained)} retained)`,
       );
     }
-    if (removed > 0 || orphans > 0) {
+    if (removed > 0 || noiseRemoved > 0 || orphans > 0) {
       log.info(
-        `pruned ${removed} run(s) and ${orphans} orphaned row(s) past retention`,
+        `pruned ${removed} run(s), ${noiseRemoved} noise run(s) and ${orphans} orphaned row(s) past retention`,
       );
     }
-    if (removed > 0 || orphans > 0 || bundles.removed > 0) publishSoon();
+    if (removed > 0 || noiseRemoved > 0 || orphans > 0 || bundles.removed > 0) {
+      publishSoon();
+    }
     // The same bundle policy on every Mac a build ran on; each holds its own.
     // Last, so a Mac that is slow to answer never holds up this machine's.
     const remoteBuilds = await remote.prune({
@@ -1037,6 +1000,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.agents.registerTool(tools.lastFailure);
   bb.agents.registerTool(tools.build);
 
+  // Periodic non-blocking WAL checkpoint so the WAL stays small between the
+  // 6-hour prune runs without adding latency to probe ticks or RPC handlers.
+  // Started here, right beside `onDispose`, after every startup await has
+  // settled so an early startup error cannot leak the timer.
+  const walCheckpointTimer = setInterval(() => {
+    if (!disposed) store.checkpointPassive();
+  }, WAL_CHECKPOINT_INTERVAL_MS);
+  walCheckpointTimer.unref?.();
+
   bb.onDispose(() => {
     // Order matters: flip the flag before detaching, so anything the tail
     // loop has already queued finds `disposed` true when it lands.
@@ -1051,6 +1023,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       clearTimeout(publishTimer);
       publishTimer = null;
     }
+    clearInterval(walCheckpointTimer);
     detachRuns.abort();
   });
 }
