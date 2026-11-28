@@ -48,6 +48,16 @@ export const AGENT_INSTRUCTIONS =
   "Use xcode_status instead of parsing build logs when checking whether a run passed. " +
   "Live builds render themselves in the prompt stack above the composer, so never announce that a build started and never paste build status into chat — the user is already looking at it.";
 
+/**
+ * xcode_build's guidance, kept out of its one-sentence description. Antigravity loads every bb tool up front and,
+ * once a session's tools pass about 20,000 bytes, leaves out the largest ones, which then cannot be called; tool
+ * instructions travel as plain text outside that budget, so the detail lives here.
+ */
+// AGENT_INSTRUCTIONS already reach every thread (contributeInstructions in server.ts) and ride on xcode_status.
+export const BUILD_INSTRUCTIONS =
+  "Prefer xcode_build over running xcodebuild through a shell: it captures a result bundle, so the outcome is read from Xcode's own artifact rather than inferred from log text. Do not poll xcode_status after calling it — it has already waited. " +
+  'Its args are the arguments passed to xcodebuild, without the program name, for example ["-scheme","App","-destination","platform=macOS","test"]; cwd is the directory to run in and defaults to this thread\'s checkout.';
+
 export interface ToolDeps {
   store: Store;
   collector: Collector;
@@ -163,8 +173,8 @@ export function createTools(deps: ToolDeps) {
   const build = {
     name: "xcode_build",
     description:
-      "Run xcodebuild and WAIT for it, returning a real pass/fail verdict with errors and failed tests. Prefer this over running xcodebuild through a shell: it captures a result bundle, so the outcome is read from Xcode's own artifact rather than inferred from log text. Do not poll xcode_status after calling this — it has already waited.",
-    instructions: AGENT_INSTRUCTIONS,
+      "Run xcodebuild and WAIT for it, returning a real pass/fail verdict with errors and failed tests.",
+    instructions: BUILD_INSTRUCTIONS,
     presentation: {
       label: {
         pending: "Running Xcode build",
@@ -172,18 +182,8 @@ export function createTools(deps: ToolDeps) {
       },
     },
     parameters: z.object({
-      args: z
-        .array(z.string().max(8192))
-        .min(1)
-        .max(512)
-        .describe(
-          'Arguments passed to xcodebuild, without the program name. Example: ["-scheme","App","-destination","platform=macOS","test"]',
-        ),
-      cwd: z
-        .string()
-        .max(4096)
-        .optional()
-        .describe("Directory to run in. Defaults to this thread's checkout."),
+      args: z.array(z.string().max(8192)).min(1).max(512),
+      cwd: z.string().max(4096).optional(),
       timeoutSeconds: z
         .number()
         .int()
