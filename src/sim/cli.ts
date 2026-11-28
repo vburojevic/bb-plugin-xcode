@@ -305,13 +305,17 @@ export function makeCliCommands(base: Ctx): Record<string, PluginCliCommand> {
       run({ options, positionals: pos }, cliCtx) {
         return gated(
           "record",
-          (ctx) =>
-            record(ctx, {
-              action: pos.action ?? "status",
-              codec: options.codec,
-              fps: options.fps,
-              json: Boolean(options.json),
-            }),
+          (ctx, c) =>
+            record(
+              ctx,
+              {
+                action: pos.action ?? "status",
+                codec: options.codec,
+                fps: options.fps,
+                json: Boolean(options.json),
+              },
+              c,
+            ),
           cliCtx,
         );
       },
@@ -544,31 +548,40 @@ async function devices(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
       stderr: `Xcode Simulators could not ask about simulators — ${detail}\n`,
     };
   }
+  const localError =
+    localRes.status === "rejected"
+      ? localRes.reason instanceof SimctlError
+        ? localRes.reason.message
+        : String(localRes.reason)
+      : null;
   const result =
     localRes.status === "fulfilled"
       ? localRes.value
       : { devices: [], bootedUdids: [], suggested: null, hasDrivableRuntime: false, installedPlatforms: [] };
   if (opts.json) {
-    return json(remoteMachines.length > 0 ? { ...result, remoteMachines } : result);
+    return json({ ...result, remoteMachines, ...(localError === null ? {} : { error: localError }) });
   }
   if (result.devices.length === 0 && remoteMachines.length === 0) {
     return { exitCode: 0, stdout: "No simulators are installed.\n" };
   }
 
   const current = ctx.live.currentDevice();
-  const rows = result.devices
-    .filter((device) => device.isAvailable)
-    .map((device) => {
+  const rows: string[] = [];
+  if (localError !== null) {
+    rows.push(`Local simulators unavailable: ${localError}`);
+  } else {
+    for (const device of result.devices.filter((d) => d.isAvailable)) {
       const flags = [
         device.state === "Booted" ? "booted" : "",
         device.udid === current?.udid ? "live" : "",
       ].filter((flag) => flag !== "");
       const suffix = flags.length === 0 ? "" : `  (${flags.join(", ")})`;
-      return `  ${device.name}  ${device.platform} ${device.osVersion}${suffix}`;
-    });
+      rows.push(`  ${device.name}  ${device.platform} ${device.osVersion}${suffix}`);
+    }
+  }
 
   for (const machine of remoteMachines) {
-    rows.push("");
+    if (rows.length > 0) rows.push("");
     rows.push(`On ${machine.name} (${machine.online ? "remote" : "offline"}):`);
     if (!machine.online) {
       rows.push(`  unavailable (${machine.error ?? "host offline"})`);
@@ -589,6 +602,7 @@ async function devices(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
 
 async function live(ctx: Ctx, opts: { device: string | null; stop: boolean }): Promise<CliResult> {
   if (opts.stop) {
+    ctx.recordings?.onDeviceStopped(undefined, ctx.live.address());
     await ctx.live.stop();
     return { exitCode: 0, stdout: "Stopped watching.\n" };
   }
@@ -673,6 +687,47 @@ async function shot(
         exitCode: 1,
         stderr: "Writing the simulator capture was not confirmed.\n",
       };
+    }
+  }
+
+  if (opts.host !== null && opts.host !== undefined && opts.host.trim() !== "") {
+    if (ctx.remote === undefined) {
+      return { exitCode: 1, stderr: "Remote Mac simulators are not available on this server.\n" };
+    }
+    const targetHost = await ctx.remote.resolveRemoteHost(opts.host);
+    if (targetHost === null) {
+      return { exitCode: 1, stderr: `No enrolled remote Mac matched "${opts.host}".\n` };
+    }
+    const scope = await ctx.scopeForInvocation({
+      threadId: cliCtx.threadId,
+      projectId: cliCtx.projectId,
+      cwd: cliCtx.cwd,
+    });
+    if (scope === null) {
+      return { exitCode: 1, stderr: NO_INVOCATION_SCOPE };
+    }
+    if (scope.hostId !== targetHost.id) {
+      const approved = await ctx.confirmAction(
+        {
+          threadId: cliCtx.threadId,
+          projectId: cliCtx.projectId ?? scope.projectId,
+        },
+        {
+          title: `Capture a simulator on ${targetHost.name}?`,
+          facts: [
+            `Machine: ${targetHost.name}`,
+            `Simulator: ${opts.udid?.trim() || "booted simulator"}`,
+            `Checkout: ${scope.scope.checkoutPath}`,
+          ],
+          confirmLabel: "Capture simulator",
+        },
+      );
+      if (!approved) {
+        return {
+          exitCode: 1,
+          stderr: "Cross-machine simulator capture was not confirmed.\n",
+        };
+      }
     }
   }
 
@@ -791,6 +846,7 @@ async function drive(
 async function record(
   ctx: Ctx,
   opts: { action: string; codec?: "h264" | "hevc"; fps?: number; json: boolean },
+  cliCtx: CliContext = {},
 ): Promise<CliResult> {
   const handlers = makeRpcHandlers(ctx);
   if (opts.action === "status") {
@@ -812,6 +868,7 @@ async function record(
       const started = await handlers.liveRecordStart({
         ...(opts.codec === undefined ? {} : { codec: opts.codec }),
         ...(opts.fps === undefined ? {} : { fps: opts.fps }),
+        ...(cliCtx.threadId === undefined ? {} : { threadId: cliCtx.threadId }),
       });
       if (opts.json) return json(started);
       return {
@@ -824,7 +881,9 @@ async function record(
   }
   if (opts.action === "stop") {
     try {
-      const saved = await handlers.liveRecordStop();
+      const saved = await handlers.liveRecordStop(
+        cliCtx.threadId === undefined ? null : { threadId: cliCtx.threadId },
+      );
       if (opts.json) return json(saved);
       const sec = Math.max(1, Math.round(saved.durationMs / 1000));
       return {

@@ -61,7 +61,10 @@ export function ControlBar({
   const [erasing, setErasing] = useState(false);
   const [confirmingShutdown, setConfirmingShutdown] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const isRecording = recording?.recording === true;
+  const isRecording =
+    recording?.recording === true &&
+    recording.udid !== null &&
+    recording.udid === state.device?.udid;
 
   useEffect(() => {
     if (!isRecording) return;

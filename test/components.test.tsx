@@ -122,6 +122,7 @@ import { FilmStrip } from "../app/sim/FilmStrip";
 import { FramesStrip, type StripFrame } from "../app/sim/FramesStrip";
 import { ControlBar } from "../app/sim/ControlBar";
 import { DevicePicker } from "../app/sim/DevicePicker";
+import { triggerRecordingDownload } from "../app/sim/live-actions";
 import { EraseDialog } from "../app/sim/EraseDialog";
 import { useXcodeThreadRowMetadata, XcodeThreadRowBadge } from "../app/ThreadRowMetadata";
 import type { VerdictRow } from "../app/sim/useStills";
@@ -515,7 +516,45 @@ describe("ControlBar and EraseDialog", () => {
     expect(onStopRecording).toHaveBeenCalledTimes(1);
   });
 
-  it("renders remote Mac simulators in DevicePicker and dispatches capture/boot actions", () => {
+  it("validates recording download URLs and rejects unsafe schemes", () => {
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    try {
+      expect(
+        triggerRecordingDownload({
+          id: "rec_0123456789abcdef",
+          udid: "U1",
+          deviceName: "iPhone",
+          bytes: 128,
+          startedAt: 1,
+          endedAt: 2,
+          durationMs: 1,
+          filename: "clip.mp4",
+          downloadUrl: "javascript:alert(1)",
+        }),
+      ).toBe(false);
+      expect(clickSpy).not.toHaveBeenCalled();
+      expect(
+        triggerRecordingDownload({
+          id: "rec_0123456789abcdef",
+          udid: "U1",
+          deviceName: "iPhone",
+          bytes: 128,
+          startedAt: 1,
+          endedAt: 2,
+          durationMs: 1,
+          filename: "clip.mp4",
+          downloadUrl: "/api/v1/plugins/xcode/http/recording?id=rec_0123456789abcdef",
+        }),
+      ).toBe(true);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("renders remote Mac simulators in DevicePicker and dispatches capture/boot actions", async () => {
     const onPick = vi.fn();
     const onRemoteCapture = vi.fn();
     const onRemoteBoot = vi.fn();
@@ -584,7 +623,23 @@ describe("ControlBar and EraseDialog", () => {
     );
 
     const trigger = screen.getByRole("button", { name: /Choose a simulator/ });
-    expect(trigger).toBeTruthy();
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+
+    expect(await screen.findByText(/On Scaleway Mini · remote/)).toBeTruthy();
+    const remoteIphone = await screen.findByText("Remote iPhone");
+    fireEvent.click(remoteIphone);
+    expect(onRemoteCapture).toHaveBeenCalledWith(
+      "host-mini",
+      "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    );
+
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const remoteIpad = await screen.findByText("Remote iPad");
+    fireEvent.click(remoteIpad);
+    expect(onRemoteBoot).toHaveBeenCalledWith(
+      "host-mini",
+      "BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF",
+    );
   });
 
   it("requires exact device name and supports Enter form submission in EraseDialog", () => {

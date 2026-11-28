@@ -12,6 +12,7 @@ import type { HostCaller } from "../remote.js";
 import type { RemoteSimDevice } from "../host/contract.js";
 import type { Ctx, ThreadScope } from "./context.js";
 import { persistCapturedFrame, type CaptureResult } from "./capture.js";
+import { frameAbsolutePath } from "./framestore.js";
 import {
   hashContent,
   insertFrames,
@@ -21,7 +22,7 @@ import {
   updateLook,
   type NewFrame,
 } from "./frames.js";
-import { dimensions, downscale, THUMB_LONG_EDGE } from "./image.js";
+import { downscale, pngDimensions, THUMB_LONG_EDGE } from "./image.js";
 import {
   describePreviewName,
   deviceKey,
@@ -29,13 +30,30 @@ import {
   newLookId,
   previewIdentity,
 } from "./model.js";
+import {
+  MAX_EXPORT_IMAGE_EDGE,
+  MAX_EXPORT_IMAGE_PIXELS,
+  MAX_EXPORT_TOTAL_BYTES,
+} from "./stills-common.js";
 import { compareAgainstBaseline } from "./stills-rpc.js";
 
 /** Timeout for listing devices on an enrolled remote Mac so an offline host never stalls local UI. */
-const REMOTE_DEVICES_TIMEOUT_MS = 4_000;
+export const REMOTE_DEVICES_TIMEOUT_MS = 4_000;
+/** Timeout for remote simulator boot, shutdown, and screenshot calls. */
+const REMOTE_ACTION_TIMEOUT_MS = 45_000;
+/** Timeout for fetching one bounded batch of remote Stills PNGs. */
+const REMOTE_STILLS_BATCH_TIMEOUT_MS = 60_000;
+/** Timeout for remote Stills build + manifest + preview render (SDK max: 30 minutes). */
+const REMOTE_STILLS_START_TIMEOUT_MS = 30 * 60_000;
+/** Cache TTL for an online remote Mac's device list. */
+const ONLINE_DEVICES_CACHE_TTL_MS = 20_000;
+/** Backoff window for an offline remote Mac so polling never hammers unreachable hosts. */
+const OFFLINE_DEVICES_BACKOFF_MS = 30_000;
 /** Keep each `stillsReadFrames` page comfortably inside the 4 MiB base64 worker cap. */
 const TARGET_BATCH_RAW_BYTES = 2 * 1024 * 1024;
 const MAX_BATCH_FILES = 16;
+/** Max raw PNG bytes accepted per remote Stills frame (matches 4 MiB base64 ceiling). */
+const MAX_REMOTE_STILLS_PNG_BYTES = 3 * 1024 * 1024;
 
 export interface RemoteHostSummary {
   id: string;
@@ -54,7 +72,13 @@ export interface RemoteMachineDevices {
 export interface RemoteSimBridge {
   listRemoteHosts(): Promise<RemoteHostSummary[]>;
   resolveRemoteHost(query: string): Promise<RemoteHostSummary | null>;
-  listDevices(signal?: AbortSignal): Promise<RemoteMachineDevices[]>;
+  listDevices(signal?: AbortSignal, options?: { bypassCache?: boolean }): Promise<RemoteMachineDevices[]>;
+  listHostDevices(
+    hostId: string,
+    signal?: AbortSignal,
+    options?: { bypassCache?: boolean },
+  ): Promise<RemoteMachineDevices | null>;
+  invalidateHostCache(hostId?: string): void;
   boot(hostId: string, udid: string, signal?: AbortSignal): Promise<{ ok: boolean; message: string }>;
   shutdown(hostId: string, udid: string, signal?: AbortSignal): Promise<{ ok: boolean; message: string }>;
   capture(
@@ -85,6 +109,8 @@ export interface RemoteSimDeps {
   listHosts(): Promise<RemoteHostSummary[]>;
   serverHostId(): Promise<string | null>;
   now?: () => number;
+  onlineCacheTtlMs?: number;
+  offlineBackoffMs?: number;
 }
 
 function mintRemoteRunId(now: number): string {
@@ -93,6 +119,16 @@ function mintRemoteRunId(now: number): string {
 
 export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
   const now = deps.now ?? Date.now;
+  const onlineCacheTtlMs = deps.onlineCacheTtlMs ?? ONLINE_DEVICES_CACHE_TTL_MS;
+  const offlineBackoffMs = deps.offlineBackoffMs ?? OFFLINE_DEVICES_BACKOFF_MS;
+
+  const deviceCache = new Map<string, { value: RemoteMachineDevices; expiresAt: number }>();
+  const inFlightProbes = new Map<string, Promise<RemoteMachineDevices>>();
+
+  const invalidateHostCache = (hostId?: string): void => {
+    if (hostId === undefined) deviceCache.clear();
+    else deviceCache.delete(hostId);
+  };
 
   const listRemoteHosts = async (): Promise<RemoteHostSummary[]> => {
     const [hosts, serverId] = await Promise.all([
@@ -116,36 +152,99 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
     );
   };
 
-  const listDevices = async (signal?: AbortSignal): Promise<RemoteMachineDevices[]> => {
+  const probeOneHost = async (
+    host: RemoteHostSummary,
+    signal?: AbortSignal,
+    bypassCache = false,
+  ): Promise<RemoteMachineDevices> => {
+    if (!bypassCache) {
+      const cached = deviceCache.get(host.id);
+      if (cached !== undefined && cached.expiresAt > now()) {
+        return { ...cached.value, name: host.name };
+      }
+      const pending = inFlightProbes.get(host.id);
+      if (pending !== undefined) return pending;
+    }
+
+    const work = (async (): Promise<RemoteMachineDevices> => {
+      const controller = new AbortController();
+      const onCallerAbort = (): void => controller.abort(signal?.reason);
+      if (signal !== undefined) {
+        if (signal.aborted) controller.abort(signal.reason);
+        else signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      const timer = setTimeout(() => {
+        controller.abort(new Error("Remote host did not answer in time."));
+      }, REMOTE_DEVICES_TIMEOUT_MS);
+      timer.unref?.();
+      try {
+        const reply = await deps.hostClient.call(
+          "simDevices",
+          {},
+          {
+            hostId: host.id,
+            timeoutMs: REMOTE_DEVICES_TIMEOUT_MS,
+            signal: controller.signal,
+          },
+        );
+        const result: RemoteMachineDevices = {
+          hostId: host.id,
+          name: host.name,
+          online: true,
+          devices: reply.devices,
+          bootedUdids: reply.bootedUdids,
+          error: null,
+        };
+        deviceCache.set(host.id, { value: result, expiresAt: now() + onlineCacheTtlMs });
+        return result;
+      } catch (error) {
+        const result: RemoteMachineDevices = {
+          hostId: host.id,
+          name: host.name,
+          online: false,
+          devices: [],
+          bootedUdids: [],
+          error: error instanceof Error ? error.message : String(error),
+        };
+        // Only cache offline backoff when the failure was not caller cancellation.
+        if (!signal?.aborted) {
+          deviceCache.set(host.id, { value: result, expiresAt: now() + offlineBackoffMs });
+        }
+        return result;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onCallerAbort);
+      }
+    })();
+
+    if (!bypassCache) {
+      inFlightProbes.set(host.id, work);
+      void work.finally(() => {
+        if (inFlightProbes.get(host.id) === work) inFlightProbes.delete(host.id);
+      });
+    }
+    return work;
+  };
+
+  const listDevices = async (
+    signal?: AbortSignal,
+    options?: { bypassCache?: boolean },
+  ): Promise<RemoteMachineDevices[]> => {
     const remotes = await listRemoteHosts();
     if (remotes.length === 0) return [];
-    return Promise.all(
-      remotes.map(async (host): Promise<RemoteMachineDevices> => {
-        try {
-          const reply = await withTimeout(
-            deps.hostClient.call("simDevices", {}, { hostId: host.id, signal }),
-            REMOTE_DEVICES_TIMEOUT_MS,
-          );
-          return {
-            hostId: host.id,
-            name: host.name,
-            online: true,
-            devices: reply.devices,
-            bootedUdids: reply.bootedUdids,
-            error: null,
-          };
-        } catch (error) {
-          return {
-            hostId: host.id,
-            name: host.name,
-            online: false,
-            devices: [],
-            bootedUdids: [],
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      }),
-    );
+    const bypass = options?.bypassCache === true;
+    return Promise.all(remotes.map((host) => probeOneHost(host, signal, bypass)));
+  };
+
+  const listHostDevices = async (
+    hostId: string,
+    signal?: AbortSignal,
+    options?: { bypassCache?: boolean },
+  ): Promise<RemoteMachineDevices | null> => {
+    const remotes = await listRemoteHosts();
+    const host = remotes.find((entry) => entry.id === hostId);
+    if (host === undefined) return null;
+    return probeOneHost(host, signal, options?.bypassCache === true);
   };
 
   const boot = async (
@@ -153,7 +252,13 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
     udid: string,
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; message: string }> => {
-    return deps.hostClient.call("simBoot", { udid }, { hostId, signal });
+    const res = await deps.hostClient.call(
+      "simBoot",
+      { udid },
+      { hostId, timeoutMs: REMOTE_ACTION_TIMEOUT_MS, signal },
+    );
+    invalidateHostCache(hostId);
+    return res;
   };
 
   const shutdown = async (
@@ -161,7 +266,13 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
     udid: string,
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; message: string }> => {
-    return deps.hostClient.call("simShutdown", { udid }, { hostId, signal });
+    const res = await deps.hostClient.call(
+      "simShutdown",
+      { udid },
+      { hostId, timeoutMs: REMOTE_ACTION_TIMEOUT_MS, signal },
+    );
+    invalidateHostCache(hostId);
+    return res;
   };
 
   const capture = async (
@@ -180,7 +291,7 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
     const reply = await deps.hostClient.call(
       "simCapture",
       { udid: input.udid, maxEdge: 1024 },
-      { hostId: input.hostId, signal: input.signal },
+      { hostId: input.hostId, timeoutMs: REMOTE_ACTION_TIMEOUT_MS, signal: input.signal },
     );
     const bytes = Buffer.from(reply.jpegBase64, "base64");
     await ctx.beforeFrameImport(bytes.byteLength);
@@ -217,7 +328,43 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
     },
   ): Promise<string> => {
     const runId = mintRemoteRunId(now());
-    let lookId: string | null = null;
+    const hostName =
+      (await listRemoteHosts()).find((h) => h.id === input.hostId)?.name ?? input.hostId;
+    const at = now();
+    const lookId = newLookId(at);
+
+    // Record the running row BEFORE calling `stillsStart` so the panel can
+    // display progress during multi-minute remote builds and always leaves a
+    // failed row with the reason if `stillsStart` fails or times out.
+    insertLook(ctx.db, {
+      id: lookId,
+      projectId: input.scope.projectId,
+      scopeKey: input.scope.scope.scopeKey,
+      kind: "stills",
+      status: "running",
+      commitSha: null,
+      branch: null,
+      deviceKey: deviceKey({
+        name: input.device ?? "Remote Simulator",
+        osVersion: "",
+        scale: 3,
+        arch: "arm64",
+      }),
+      deviceUdid: null,
+      deviceName: input.device,
+      osVersion: null,
+      scale: null,
+      startedAt: at,
+      expectedCount: null,
+      meta: {
+        machineName: hostName,
+        buildVia: "xcodebuild",
+        checkoutPath: input.scope.scope.checkoutPath,
+      },
+    });
+    ctx.publish("look");
+
+    let wroteDisk = false;
     try {
       const started = await deps.hostClient.call(
         "stillsStart",
@@ -228,35 +375,19 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
           ...(ctx.settings().scheme !== "" ? { scheme: ctx.settings().scheme } : {}),
           ...(input.device !== null && input.device !== "" ? { device: input.device } : {}),
         },
-        { hostId: input.hostId, signal: input.signal },
+        { hostId: input.hostId, timeoutMs: REMOTE_STILLS_START_TIMEOUT_MS, signal: input.signal },
       );
       if (!started.ok) {
         throw new Error(started.message);
       }
 
-      const safeFrames = started.frames.filter(
-        (frame) =>
-          basename(frame.filename) === frame.filename &&
-          frame.filename.endsWith(".png") &&
-          !frame.filename.includes("\0"),
-      );
-
-      const at = now();
-      lookId = newLookId(at);
       const key = deviceKey({
         name: started.device.name,
         osVersion: started.device.osVersion,
         scale: started.device.scale,
         arch: started.arch,
       });
-      const hostName = (await listRemoteHosts()).find((h) => h.id === input.hostId)?.name ?? input.hostId;
-
-      insertLook(ctx.db, {
-        id: lookId,
-        projectId: input.scope.projectId,
-        scopeKey: input.scope.scope.scopeKey,
-        kind: "stills",
-        status: "running",
+      updateLook(ctx.db, lookId, {
         commitSha: started.commitSha,
         branch: started.branch,
         deviceKey: key,
@@ -264,15 +395,39 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
         deviceName: started.device.name,
         osVersion: started.device.osVersion,
         scale: started.device.scale,
-        startedAt: at,
         expectedCount: started.manifestRan ? started.manifest.length : null,
-        meta: { manifest: started.manifest, remoteHost: hostName },
+      });
+      mergeLookMeta(ctx.db, lookId, {
+        manifest: started.manifest,
+        machineName: hostName,
+        arch: started.arch,
+        scheme: started.scheme,
+        buildVia: "xcodebuild",
       });
       ctx.publish("look");
 
-      const incomingBytes = safeFrames.reduce((sum, f) => sum + f.bytes, 0);
-      await ctx.beforeFrameImport(incomingBytes);
+      // Deduplicate and sanitize frame list before requesting bytes.
+      const seenMeta = new Set<string>();
+      const safeFrames = started.frames.filter((frame) => {
+        if (
+          basename(frame.filename) !== frame.filename ||
+          !frame.filename.endsWith(".png") ||
+          frame.filename.includes("\0") ||
+          seenMeta.has(frame.filename)
+        ) {
+          return false;
+        }
+        seenMeta.add(frame.filename);
+        return true;
+      });
+
+      let reservedBytes = safeFrames.reduce((sum, f) => sum + f.bytes, 0);
+      if (reservedBytes > MAX_EXPORT_TOTAL_BYTES) {
+        throw new Error("The remote preview export exceeded the total transfer size limit.");
+      }
+      await ctx.beforeFrameImport(reservedBytes);
       await ctx.store.ensureLookDir(input.scope.scope.scopeKey, lookId);
+      wroteDisk = true;
 
       // Chunk frame fetches to keep every RPC response comfortably under 4 MiB base64.
       const metaByName = new Map(safeFrames.map((frame) => [frame.filename, frame]));
@@ -295,6 +450,7 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
 
       const newFrames: NewFrame[] = [];
       const importedNames = new Set<string>();
+      let actualIncomingBytes = 0;
       let bytesTotal = 0;
 
       for (const batch of batches) {
@@ -302,28 +458,71 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
         const reply = await deps.hostClient.call(
           "stillsReadFrames",
           { runId: started.runId, filenames: batch },
-          { hostId: input.hostId, signal: input.signal },
+          {
+            hostId: input.hostId,
+            timeoutMs: REMOTE_STILLS_BATCH_TIMEOUT_MS,
+            signal: input.signal,
+          },
         );
         for (const item of reply.frames) {
+          if (importedNames.has(item.filename)) continue;
           const meta = metaByName.get(item.filename);
           if (meta === undefined) continue;
           const bytes = Buffer.from(item.pngBase64, "base64");
-          const verifiedSize = dimensions(bytes);
-          if (verifiedSize === null) continue;
+          if (bytes.byteLength === 0 || bytes.byteLength > MAX_REMOTE_STILLS_PNG_BYTES) {
+            throw new Error(`Remote preview "${item.filename}" exceeded the single-image size limit.`);
+          }
+          const verifiedSize = pngDimensions(bytes);
+          if (
+            verifiedSize === null ||
+            verifiedSize.width > MAX_EXPORT_IMAGE_EDGE ||
+            verifiedSize.height > MAX_EXPORT_IMAGE_EDGE ||
+            verifiedSize.width * verifiedSize.height > MAX_EXPORT_IMAGE_PIXELS
+          ) {
+            throw new Error(`Remote preview "${item.filename}" had invalid PNG dimensions.`);
+          }
+          const sidecarBytes =
+            meta.sidecarJson === null ? 0 : Buffer.byteLength(meta.sidecarJson, "utf8");
+          actualIncomingBytes += bytes.byteLength + sidecarBytes;
+          if (actualIncomingBytes > MAX_EXPORT_TOTAL_BYTES) {
+            throw new Error("The remote preview export exceeded the total transfer size limit.");
+          }
+          if (actualIncomingBytes > reservedBytes) {
+            await ctx.beforeFrameImport(actualIncomingBytes);
+            reservedBytes = actualIncomingBytes;
+          }
+
           const relPath = item.filename;
           const thumbRelPath = relPath.replace(/\.png$/i, ".thumb.jpg");
           const written = await ctx.store.write(
             { scopeKey: input.scope.scope.scopeKey, lookId, relPath },
             bytes,
           );
-          const framePath = `${ctx.store.root}/${input.scope.scope.scopeKey}/${lookId}/${relPath}`;
-          const thumbPath = `${ctx.store.root}/${input.scope.scope.scopeKey}/${lookId}/${thumbRelPath}`;
-          const madeThumb = await downscale(framePath, thumbPath, THUMB_LONG_EDGE);
-          const thumbBytes = madeThumb
-            ? await stat(thumbPath)
-                .then((info) => info.size)
-                .catch(() => 0)
-            : 0;
+          const framePath = frameAbsolutePath(ctx.framesRoot, {
+            scopeKey: input.scope.scope.scopeKey,
+            lookId,
+            relPath,
+          });
+          const thumbPath = frameAbsolutePath(ctx.framesRoot, {
+            scopeKey: input.scope.scope.scopeKey,
+            lookId,
+            relPath: thumbRelPath,
+          });
+          const madeThumb =
+            framePath !== null && thumbPath !== null
+              ? await downscale(framePath, thumbPath, THUMB_LONG_EDGE)
+              : false;
+          const thumbBytes =
+            madeThumb && thumbPath !== null
+              ? await stat(thumbPath)
+                  .then((info) => info.size)
+                  .catch(() => 0)
+              : 0;
+          actualIncomingBytes += thumbBytes;
+          if (actualIncomingBytes > reservedBytes) {
+            await ctx.beforeFrameImport(actualIncomingBytes);
+            reservedBytes = actualIncomingBytes;
+          }
           bytesTotal += written + thumbBytes;
 
           const sidecar = parseSidecar(meta.sidecarJson);
@@ -334,7 +533,7 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
             lookId,
             identity: previewIdentity(item.filename),
             source: "preview",
-            displayName: parsedName.displayName,
+            displayName: sidecar.displayName ?? parsedName.displayName,
             groupName: parsedName.groupName,
             relPath,
             thumbRelPath: madeThumb ? thumbRelPath : null,
@@ -384,7 +583,7 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
               target: {
                 projectRelPath: "",
                 shape: "xcodeproj",
-                scheme: "",
+                scheme: started.scheme,
                 destination: "",
                 derivedDataPath: "",
                 resultBundlePath: "",
@@ -406,18 +605,20 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
       ctx.publish("look");
       return lookId;
     } catch (error) {
-      if (lookId !== null) {
-        updateLook(ctx.db, lookId, {
-          status: "failed",
-          endedAt: now(),
-          error: error instanceof Error ? error.message : String(error),
-        });
-        ctx.publish("look");
+      if (wroteDisk) {
+        await ctx.store.removeLook(input.scope.scope.scopeKey, lookId).catch(() => undefined);
       }
+      updateLook(ctx.db, lookId, {
+        status: "failed",
+        endedAt: now(),
+        bytesTotal: 0,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      ctx.publish("look");
       throw error;
     } finally {
       await deps.hostClient
-        .call("stillsCleanup", { runId }, { hostId: input.hostId })
+        .call("stillsCleanup", { runId }, { hostId: input.hostId, timeoutMs: 15_000 })
         .catch(() => undefined);
     }
   };
@@ -426,26 +627,11 @@ export function createRemoteSimBridge(deps: RemoteSimDeps): RemoteSimBridge {
     listRemoteHosts,
     resolveRemoteHost,
     listDevices,
+    listHostDevices,
+    invalidateHostCache,
     boot,
     shutdown,
     capture,
     runStills,
   };
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Remote host did not answer in time.")), ms);
-    timer.unref?.();
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
 }

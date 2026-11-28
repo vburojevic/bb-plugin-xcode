@@ -160,7 +160,10 @@ let rpc: Rpc | null = null;
 const mountedScopes = new Map<symbol, ScopeHints>();
 let inFlight = false;
 let queued = false;
+let devicesInFlight = false;
+let devicesQueued = false;
 let requestSeq = 0;
+let mutationSeq = 0;
 let lastScopeKey = "";
 
 function activeScopeHints(): ScopeHints {
@@ -262,12 +265,36 @@ function getSnapshot(): Snapshot {
 }
 
 /**
- * Reload both facts, at most one request pair at a time.
- *
- * A boot fires several signals in a row; without the queue a slow `simctl`
- * turns each into a parallel request and they resolve out of order, so the
- * panel briefly shows an older truth than the one it already had.
+ * Reload local live state, frames, and recording status without letting a slow
+ * or offline remote Mac in `devices()` block UI updates.
  */
+function refreshDevices(): void {
+  const client = rpc;
+  if (client === null) return;
+  if (devicesInFlight) {
+    devicesQueued = true;
+    return;
+  }
+  devicesInFlight = true;
+  client
+    .call("devices")
+    .then(
+      (devices) => {
+        emit({ devices: devices as DeviceList });
+      },
+      (error: unknown) => {
+        if (snapshot.devices === null) emit({ error: describe(error) });
+      },
+    )
+    .finally(() => {
+      devicesInFlight = false;
+      if (devicesQueued) {
+        devicesQueued = false;
+        refreshDevices();
+      }
+    });
+}
+
 function refresh(): void {
   const client = rpc;
   if (client === null) return;
@@ -277,34 +304,38 @@ function refresh(): void {
     lastScopeKey = nextScopeKey;
     requestSeq += 1;
   }
+  refreshDevices();
   if (inFlight) {
     queued = true;
     return;
   }
   inFlight = true;
   const seq = ++requestSeq;
+  const mut = mutationSeq;
   emit({ isLoading: snapshot.state === null });
 
   Promise.allSettled([
     client.call("liveState", {}),
-    client.call("devices"),
     client.call("liveFrames", {
       threadId: scope.threadId,
       projectId: scope.projectId,
     }),
     client.call("liveRecordStatus"),
   ])
-    .then(([live, devices, frames, rec]) => {
+    .then(([live, frames, rec]) => {
       const patch: Partial<Snapshot> = { isLoading: false, error: null };
-      // Keep whatever durable state is already on screen when a call fails.
-      if (live.status === "fulfilled") patch.state = live.value as LiveState;
-      else patch.error = describe(live.reason);
-      if (devices.status === "fulfilled") patch.devices = devices.value as DeviceList;
-      else patch.error = patch.error ?? describe(devices.reason);
-      if (frames.status === "fulfilled" && seq === requestSeq) {
+      const fresh = mut === mutationSeq;
+      // Keep whatever durable state is already on screen when a call fails,
+      // and never overwrite newer optimistic mutations with a stale refresh.
+      if (live.status === "fulfilled") {
+        if (fresh) patch.state = live.value as LiveState;
+      } else {
+        patch.error = describe(live.reason);
+      }
+      if (frames.status === "fulfilled" && seq === requestSeq && fresh) {
         patch.frames = (frames.value as { frames: CapturedFrame[] }).frames;
       }
-      if (rec.status === "fulfilled") {
+      if (rec.status === "fulfilled" && fresh) {
         patch.recording = rec.value as RecordingState;
       }
       emit(patch);
@@ -329,7 +360,10 @@ export function resetLiveStore(): void {
   mountedScopes.clear();
   inFlight = false;
   queued = false;
+  devicesInFlight = false;
+  devicesQueued = false;
   requestSeq += 1;
+  mutationSeq += 1;
   lastScopeKey = "";
   touches = null;
   stepChain = Promise.resolve();
@@ -351,7 +385,6 @@ export interface LiveApi extends Snapshot {
   capture: (label?: string) => Promise<{ summary: string }>;
   remoteCapture: (hostId: string, udid: string, label?: string) => Promise<{ summary: string }>;
   remoteBoot: (hostId: string, udid: string) => Promise<{ ok: boolean; message: string }>;
-  remoteShutdown: (hostId: string, udid: string) => Promise<{ ok: boolean; message: string }>;
   startRecording: (options?: { codec?: "h264" | "hevc"; fps?: number }) => Promise<void>;
   stopRecording: () => Promise<SavedRecording>;
   reportStall: () => void;
@@ -396,6 +429,7 @@ export function useLive(): LiveApi {
   const start = useCallback(
     async (device?: string) => {
       const next = await client.call("liveStart", device === undefined ? {} : { device });
+      mutationSeq += 1;
       emit({ state: next as LiveState });
       refresh();
     },
@@ -404,12 +438,14 @@ export function useLive(): LiveApi {
 
   const stop = useCallback(async () => {
     const next = await client.call("liveStop", {});
+    mutationSeq += 1;
     emit({ state: next as LiveState });
   }, [client]);
 
   const shutdown = useCallback(
     async (udid: string) => {
       const next = await client.call("liveStop", { shutdown: udid, threadId, projectId });
+      mutationSeq += 1;
       emit({ state: next as LiveState });
       refresh();
     },
@@ -419,6 +455,7 @@ export function useLive(): LiveApi {
   const erase = useCallback(
     async (udid: string) => {
       const next = await client.call("liveStop", { erase: udid, threadId, projectId });
+      mutationSeq += 1;
       emit({ state: next as LiveState });
       refresh();
     },
@@ -456,6 +493,7 @@ export function useLive(): LiveApi {
       })) as { frame: CapturedFrame; summary: string };
       // The new tile appears where frames live, which is a better confirmation
       // than a toast that covers it.
+      mutationSeq += 1;
       emit({ frames: [result.frame, ...snapshot.frames].slice(0, 12) });
       return { summary: result.summary };
     },
@@ -471,6 +509,7 @@ export function useLive(): LiveApi {
         threadId,
         projectId,
       })) as { frame: CapturedFrame; summary: string };
+      mutationSeq += 1;
       emit({ frames: [result.frame, ...snapshot.frames].slice(0, 12) });
       return { summary: result.summary };
     },
@@ -485,33 +524,12 @@ export function useLive(): LiveApi {
         threadId,
         projectId,
       })) as { ok: boolean; message: string };
-      refresh();
+      refreshDevices();
       return result;
     },
     [client, projectId, threadId],
   );
 
-  const remoteShutdown = useCallback(
-    async (hostId: string, udid: string) => {
-      const result = (await client.call("remoteSimShutdown", {
-        hostId,
-        udid,
-        threadId,
-        projectId,
-      })) as { ok: boolean; message: string };
-      refresh();
-      return result;
-    },
-    [client, projectId, threadId],
-  );
-
-  /**
-   * The panel's watchdog telling the server its stream died.
-   *
-   * This is the only stall detector that works: an `<img>` whose multipart
-   * stream wedges fires no event at all, so nothing server-side can tell it
-   * from a device showing a static screen.
-   */
   const startRecording = useCallback(
     async (options?: { codec?: "h264" | "hevc"; fps?: number }) => {
       const started = (await client.call("liveRecordStart", options ?? {})) as {
@@ -520,6 +538,7 @@ export function useLive(): LiveApi {
         deviceName: string;
         startedAt: number;
       };
+      mutationSeq += 1;
       emit({
         recording: {
           recording: started.recording,
@@ -534,7 +553,8 @@ export function useLive(): LiveApi {
   );
 
   const stopRecording = useCallback(async () => {
-    const saved = (await client.call("liveRecordStop")) as SavedRecording;
+    const saved = (await client.call("liveRecordStop", null)) as SavedRecording;
+    mutationSeq += 1;
     emit({
       recording: {
         recording: false,
@@ -585,7 +605,6 @@ export function useLive(): LiveApi {
       capture,
       remoteCapture,
       remoteBoot,
-      remoteShutdown,
       startRecording,
       stopRecording,
       reportStall,
@@ -602,7 +621,6 @@ export function useLive(): LiveApi {
       capture,
       remoteCapture,
       remoteBoot,
-      remoteShutdown,
       startRecording,
       stopRecording,
       reportStall,

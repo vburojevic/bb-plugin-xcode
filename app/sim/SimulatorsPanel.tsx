@@ -22,22 +22,11 @@ import { StillsPanel } from "./StillsPanel";
 import { FilmStrip } from "./FilmStrip";
 import { Onboarding } from "./Onboarding";
 import { Doctor } from "./Doctor";
-import { useLive, type SavedRecording } from "./useLive";
+import { useLive } from "./useLive";
+import { runStartRecording, runStopRecording } from "./live-actions";
 import { isOnboarded, useStills } from "./useStills";
 import { PANEL_PATH } from "./route";
-import { formatBytes } from "../../src/sim/format.js";
 import type { Step } from "../../src/sim/steps.js";
-
-export function triggerRecordingDownload(saved: SavedRecording): void {
-  if (typeof document === "undefined") return;
-  const link = document.createElement("a");
-  link.href = saved.downloadUrl;
-  link.download = saved.filename;
-  link.rel = "noopener";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-}
 
 /** `stills/<lookId>/<identity>` — the identity may contain slashes. */
 export function parseStillsPath(subPath: string): { lookId?: string; identity?: string } {
@@ -125,28 +114,8 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
                 })
                 .finally(() => setBusy(false));
             }}
-            onStartRecording={() => {
-              setBusy(true);
-              void live
-                .startRecording()
-                .catch((error: unknown) => {
-                  toast.error(error instanceof Error ? error.message : String(error));
-                })
-                .finally(() => setBusy(false));
-            }}
-            onStopRecording={() => {
-              setBusy(true);
-              void live
-                .stopRecording()
-                .then((saved) => {
-                  triggerRecordingDownload(saved);
-                  toast.success(`Saved ${saved.filename} (${formatBytes(saved.bytes)})`);
-                })
-                .catch((error: unknown) => {
-                  toast.error(error instanceof Error ? error.message : String(error));
-                })
-                .finally(() => setBusy(false));
-            }}
+            onStartRecording={() => runStartRecording(live, setBusy)}
+            onStopRecording={() => runStopRecording(live, setBusy)}
             shutdownEnds={null}
             onShutdown={() => {
               const udid = live.state?.device?.udid;
@@ -204,11 +173,12 @@ function StillsRoute({ subPath, go }: { subPath: string; go: (next: string) => v
   return (
     <StillsPanel
       summary={stills.summary}
-      isOnboarded={isOnboarded(stills.plan)}
+      isOnboarded={isOnboarded(stills.plan) || stills.summary?.lookId != null}
       onboarding={
         <Onboarding
           plan={stills.plan}
           busy={busy}
+          onRun={() => void guard(stills.run())}
           onApply={async () => {
             const result = await guard(stills.applyOnboarding());
             return result?.written ?? null;

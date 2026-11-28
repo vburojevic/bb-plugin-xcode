@@ -19,21 +19,29 @@ export interface OnboardingProps {
   plan: OnboardPlan | null;
   onApply: () => Promise<string[] | null> | void;
   onChoose: (relPath: string) => void;
+  onRun?: () => void;
   busy: boolean;
 }
 
-export function Onboarding({ plan, onApply, onChoose, busy }: OnboardingProps) {
+export function Onboarding({ plan, onApply, onChoose, onRun, busy }: OnboardingProps) {
   const [applied, setApplied] = useState<string[] | null>(null);
 
   if (plan === null) return <div className="bbxs-skeleton m-4 h-40" aria-hidden />;
 
   if (plan.checkoutElsewhere !== null) {
     return (
-      <div className="p-4">
+      <div className="space-y-3 p-4">
         <Alert>
-          <AlertTitle>This checkout is on another machine</AlertTitle>
-          <AlertDescription>{plan.checkoutElsewhere} Live is unaffected — it needs no checkout.</AlertDescription>
+          <AlertTitle>This checkout is on another Mac</AlertTitle>
+          <AlertDescription>
+            {plan.checkoutElsewhere} Stills can render previews on that enrolled Mac over bb.host and diff them here.
+          </AlertDescription>
         </Alert>
+        {onRun ? (
+          <Button size="sm" disabled={busy} onClick={onRun}>
+            Render previews on remote Mac
+          </Button>
+        ) : null}
       </div>
     );
   }

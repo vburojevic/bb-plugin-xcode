@@ -503,9 +503,11 @@ export function createFakePluginHost(options: FakeHostOptions = {}): { bb: unkno
     },
 
     async fetchHttp(method, path, init) {
-      const route = httpRoutes.get(`${method.toUpperCase()} ${path}`);
+      const routePath = path.split("?")[0]!;
+      const route = httpRoutes.get(`${method.toUpperCase()} ${routePath}`);
       if (route === undefined) throw new Error(`no route for ${method} ${path}`);
-      const url = new URL(`http://127.0.0.1/api/v1/plugins/${pluginId}/http/${path}`);
+      const normalized = path.startsWith("/") ? path.slice(1) : path;
+      const url = new URL(`http://127.0.0.1/api/v1/plugins/${pluginId}/http/${normalized}`);
       const request = new Request(url, init);
       const context = {
         req: {

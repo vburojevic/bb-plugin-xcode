@@ -522,6 +522,7 @@ export const hostContract = defineRpcContract({
             })
             .strict(),
           arch: z.string().max(32),
+          scheme: z.string().max(256),
           commitSha: z.string().max(64).nullable(),
           branch: z.string().max(256).nullable(),
           manifest: z.array(z.string().max(512)).max(1000),

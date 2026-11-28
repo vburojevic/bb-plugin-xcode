@@ -477,6 +477,7 @@ export const rpcContract = defineRpcContract({
       .object({
         codec: z.enum(["h264", "hevc"]).optional(),
         fps: z.number().int().min(1).max(120).optional(),
+        threadId: scopeHintId,
       })
       .strict(),
     output: z
@@ -490,7 +491,14 @@ export const rpcContract = defineRpcContract({
   },
   /** Stop the active MP4 recording and return its download URL and metadata. */
   liveRecordStop: {
-    input: z.null(),
+    input: z.union([
+      z.null(),
+      z
+        .object({
+          threadId: scopeHintId,
+        })
+        .strict(),
+    ]),
     output: savedRecordingSchema,
   },
   /** Boot a simulator on an enrolled remote Mac over `bb.host` (requires confirmation). */

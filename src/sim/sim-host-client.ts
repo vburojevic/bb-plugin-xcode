@@ -14,6 +14,8 @@ import { createWriteStream } from "node:fs";
 import { rm } from "node:fs/promises";
 import { request } from "node:http";
 import type { IncomingMessage } from "node:http";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 export interface SimHostAddress {
   port: number;
@@ -563,6 +565,18 @@ export async function recordingStart(
   return { recording: true, startedAt: parsed.startedAt, token: parsed.token };
 }
 
+export const SAFE_RECORDING_FILENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.mp4$/;
+
+export function sanitizeRecordingFilename(raw: string | null | undefined, fallback: string): string {
+  const safeFallback = SAFE_RECORDING_FILENAME_PATTERN.test(fallback) ? fallback : "simulator-recording.mp4";
+  if (typeof raw !== "string") return safeFallback;
+  const trimmed = raw.trim();
+  if (!SAFE_RECORDING_FILENAME_PATTERN.test(trimmed) || trimmed.includes("..")) {
+    return safeFallback;
+  }
+  return trimmed;
+}
+
 /**
  * Stop an active MP4 recording and stream the finalized bytes directly to a
  * private destination file without buffering the video on the Node heap.
@@ -573,6 +587,9 @@ export async function recordingStopToFile(
   destPath: string,
   options: { token?: string; maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<RecordingStopResult> {
+  if (options.signal?.aborted) {
+    throw new SimHostError("Recording stop aborted.", null);
+  }
   const maxBytes = options.maxBytes ?? MAX_RECORDING_BYTES;
   const timeoutMs = options.timeoutMs ?? 60_000;
   const params = new URLSearchParams();
@@ -593,68 +610,82 @@ export async function recordingStopToFile(
     throw new SimHostError(extractJsonError(text) ?? `Could not stop recording (${status}).`, status);
   }
 
-  const declared = Number(response.headers["content-length"]);
+  const rawLength = response.headers["content-length"];
+  const declared =
+    typeof rawLength === "string" && /^\d+$/.test(rawLength.trim())
+      ? Number(rawLength.trim())
+      : Number.NaN;
   if (Number.isFinite(declared) && declared > maxBytes) {
     response.destroy();
     throw new SimHostError("The recording exceeded the safety size limit.", status);
+  }
+  if (options.signal?.aborted) {
+    response.destroy();
+    throw new SimHostError("Recording stop aborted.", null);
   }
 
   const rawMeta = response.headers["x-serve-sim-recording"];
   const meta = typeof rawMeta === "string" ? safeJsonObject(rawMeta) : null;
   const disposition = response.headers["content-disposition"];
-  const filenameMatch = typeof disposition === "string" ? /filename="([^"/\\]+)"/.exec(disposition) : null;
-  const filename = filenameMatch?.[1] ?? `simulator-${udid.slice(0, 8).toLowerCase()}.mp4`;
+  const filenameMatch = typeof disposition === "string" ? /filename="([^"]+)"/.exec(disposition) : null;
+  const fallbackName = `simulator-${udid.slice(0, 8).toLowerCase()}.mp4`;
+  const filename = sanitizeRecordingFilename(filenameMatch?.[1], fallbackName);
 
   const writer = createWriteStream(destPath, { flags: "wx", mode: 0o600 });
+  const writerClosed = new Promise<void>((resolve) => {
+    if (writer.closed) resolve();
+    else writer.once("close", () => resolve());
+  });
   let totalBytes = 0;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const onAbort = (): void => {
-    response.destroy(new SimHostError("Recording stop aborted.", null));
+  const sizeLimiter = new Transform({
+    transform(chunk, _encoding, callback) {
+      const size = Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk as Uint8Array);
+      totalBytes += size;
+      if (totalBytes > maxBytes) {
+        callback(new SimHostError("The recording exceeded the safety size limit.", status));
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+
+  const controller = new AbortController();
+  const onCallerAbort = (): void => {
+    controller.abort(new SimHostError("Recording stop aborted.", null));
   };
-  if (options.signal !== undefined) {
-    if (options.signal.aborted) {
-      response.destroy();
-      writer.destroy();
-      await rm(destPath, { force: true }).catch(() => undefined);
-      throw new SimHostError("Recording stop aborted.", null);
-    }
-    options.signal.addEventListener("abort", onAbort, { once: true });
-  }
-  timer = setTimeout(() => {
-    response.destroy(new SimHostError("Timed out reading the finalized MP4 recording.", null));
+  options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new SimHostError("Timed out reading the finalized MP4 recording.", null));
   }, timeoutMs);
   timer.unref?.();
 
   try {
-    for await (const rawChunk of response) {
-      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
-      totalBytes += chunk.byteLength;
-      if (totalBytes > maxBytes) {
-        throw new SimHostError("The recording exceeded the safety size limit.", status);
-      }
-      if (!writer.write(chunk)) {
-        await new Promise<void>((resolve, reject) => {
-          writer.once("drain", resolve);
-          writer.once("error", reject);
-        });
-      }
+    await pipeline(response, sizeLimiter, writer, { signal: controller.signal });
+    if (!response.complete) {
+      throw new SimHostError("The capture host ended the recording stream early.", status);
     }
-    await new Promise<void>((resolve, reject) => {
-      writer.once("error", reject);
-      writer.end(() => resolve());
-    });
     if (totalBytes === 0) {
       throw new SimHostError("The capture host returned an empty recording.", status);
+    }
+    if (Number.isFinite(declared) && declared > 0 && totalBytes !== declared) {
+      throw new SimHostError(
+        `The recording was truncated (${totalBytes} of ${declared} bytes received).`,
+        status,
+      );
     }
     return { bytes: totalBytes, filename, meta };
   } catch (error) {
     response.destroy();
     writer.destroy();
+    await writerClosed;
     await rm(destPath, { force: true }).catch(() => undefined);
+    if (controller.signal.aborted && controller.signal.reason instanceof Error) {
+      throw controller.signal.reason;
+    }
     throw error;
   } finally {
-    if (timer !== null) clearTimeout(timer);
-    options.signal?.removeEventListener("abort", onAbort);
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onCallerAbort);
   }
 }
 

@@ -210,7 +210,8 @@ export function makeCaptureTool(
             ? `${result.summary} The frame was saved but could not be downscaled for this reply — open the Xcode panel to see it.`
             : result.summary;
         let text = captureText;
-        if (!targetingOtherDevice) {
+        const capturedRemotely = liveDevice === null || result.summary.includes(" (on ");
+        if (!targetingOtherDevice && !capturedRemotely) {
           const hostStatus = await currentHostStreamStatus(ctx, deps.status ?? host.streamStatus);
           // The durable JPEG came from the capture host independently of the
           // viewer canvas. Correlation belongs in text only: changing capture

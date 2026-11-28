@@ -106,11 +106,20 @@ export function makeStillsHandlers(ctx: Ctx) {
         if (scope === null) {
           throw new Error("Xcode Simulators could not work out which project this is.");
         }
+        let targetHostName: string | null = null;
+        if (scope.checkoutElsewhere !== null && scope.hostId != null && ctx.remote !== undefined) {
+          const hosts = await ctx.remote.listRemoteHosts();
+          targetHostName = hosts.find((entry) => entry.id === scope.hostId)?.name ?? null;
+        }
         const approved = await ctx.confirmAction(
           { threadId, projectId: projectId ?? scope.projectId },
           {
-            title: "Run the preview test target on the host?",
+            title:
+              targetHostName === null
+                ? "Run the preview test target on the host?"
+                : `Run the preview test target on ${targetHostName}?`,
             facts: [
+              ...(targetHostName === null ? [] : [`Machine: ${targetHostName}`]),
               `Checkout: ${scope.scope.checkoutPath}`,
               "Xcode test targets and package/compiler plugins execute code as your host user.",
             ],
@@ -559,6 +568,9 @@ function factsFor(
     value: `${meta.threshold ?? ctx.settings().diffThreshold} of the pixels, unless a preview overrides it`,
   });
   facts.push({ label: "Manifest", value: look.manifestRan ? "ran" : "did not run" });
+  if (meta.machineName !== undefined) {
+    facts.push({ label: "Machine", value: meta.machineName });
+  }
   if (meta.serveSimVersion !== undefined) {
     facts.push({ label: "serve-sim", value: meta.serveSimVersion });
   }

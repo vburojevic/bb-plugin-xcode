@@ -20,9 +20,13 @@ import { DevicePicker } from "./DevicePicker";
 import { PANEL_PATH } from "./route";
 import { LivePanel } from "./LivePanel";
 import { ControlBar } from "./ControlBar";
-import { triggerRecordingDownload } from "./SimulatorsPanel";
+import {
+  runRemoteBoot,
+  runRemoteCapture,
+  runStartRecording,
+  runStopRecording,
+} from "./live-actions";
 import { useLive } from "./useLive";
-import { formatBytes } from "../../src/sim/format.js";
 import type { rpcContract } from "../../src/sim/contract.js";
 import type { Step } from "../../src/sim/steps.js";
 
@@ -126,22 +130,8 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
             devices={live.devices}
             liveUdid={current?.udid ?? null}
             onPick={switchTo}
-            onRemoteCapture={(hostId, udid) =>
-              void live
-                .remoteCapture(hostId, udid)
-                .then((res) => toast.success(res.summary))
-                .catch((error: unknown) =>
-                  toast.error(error instanceof Error ? error.message : String(error)),
-                )
-            }
-            onRemoteBoot={(hostId, udid) =>
-              void live
-                .remoteBoot(hostId, udid)
-                .then((res) => (res.ok ? toast.success(res.message) : toast.error(res.message)))
-                .catch((error: unknown) =>
-                  toast.error(error instanceof Error ? error.message : String(error)),
-                )
-            }
+            onRemoteCapture={(hostId, udid) => runRemoteCapture(live, hostId, udid)}
+            onRemoteBoot={(hostId, udid) => runRemoteBoot(live, hostId, udid)}
             label="Change"
           />
         ) : null}
@@ -182,28 +172,8 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
                   })
                   .finally(() => setBusy(false));
               }}
-              onStartRecording={() => {
-                setBusy(true);
-                void live
-                  .startRecording()
-                  .catch((error: unknown) => {
-                    toast.error(error instanceof Error ? error.message : String(error));
-                  })
-                  .finally(() => setBusy(false));
-              }}
-              onStopRecording={() => {
-                setBusy(true);
-                void live
-                  .stopRecording()
-                  .then((saved) => {
-                    triggerRecordingDownload(saved);
-                    toast.success(`Saved ${saved.filename} (${formatBytes(saved.bytes)})`);
-                  })
-                  .catch((error: unknown) => {
-                    toast.error(error instanceof Error ? error.message : String(error));
-                  })
-                  .finally(() => setBusy(false));
-              }}
+              onStartRecording={() => runStartRecording(live, setBusy)}
+              onStopRecording={() => runStopRecording(live, setBusy)}
               shutdownEnds={null}
               onShutdown={() => {
                 const udid = live.state?.device?.udid;

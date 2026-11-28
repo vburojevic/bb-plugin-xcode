@@ -136,6 +136,7 @@ export async function findCandidates(checkoutPath: string, depth = SEARCH_DEPTH)
       return;
     }
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       if (entry.name.startsWith(".") && entry.name !== ".") continue;
       const childRel = relative === "" ? entry.name : `${relative}/${entry.name}`;
       const shape = shapeOf(entry.name);

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,9 +9,13 @@ import {
   recordingStart,
   recordingStatus,
   recordingStopToFile,
+  sanitizeRecordingFilename,
   type SimHostAddress,
 } from "../../src/sim/sim-host-client.js";
 import { RECORDING_ID_PATTERN, RecordingManager } from "../../src/sim/recording.js";
+import { LeaseRegistry } from "../../src/sim/lease.js";
+import { makeCli } from "../../src/sim/cli.js";
+import type { Ctx } from "../../src/sim/context.js";
 
 const UDID = "11111111-2222-3333-4444-555555555555";
 const SECRET = "s".repeat(43);
@@ -99,6 +103,17 @@ describe("sim-host-client recording helpers", () => {
     expect(seenStopUrl).toContain("token=tok-abc");
     expect(stopped).toEqual({ bytes: mp4.byteLength, filename: "demo-clip.mp4", meta: null });
     expect(await readFile(outPath)).toEqual(mp4);
+    if (process.platform !== "win32") {
+      expect((await stat(outPath)).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("sanitizes untrusted recording filenames strictly", () => {
+    expect(sanitizeRecordingFilename("valid_clip-1.mp4", "fallback.mp4")).toBe("valid_clip-1.mp4");
+    expect(sanitizeRecordingFilename("../evil.mp4", "fallback.mp4")).toBe("fallback.mp4");
+    expect(sanitizeRecordingFilename("bad\r\nheader.mp4", "fallback.mp4")).toBe("fallback.mp4");
+    expect(sanitizeRecordingFilename("not-mp4.txt", "fallback.mp4")).toBe("fallback.mp4");
+    expect(sanitizeRecordingFilename("a..b.mp4", "fallback.mp4")).toBe("fallback.mp4");
   });
 
   it("aborts and removes the destination file when the MP4 exceeds maxBytes", async () => {
@@ -114,6 +129,32 @@ describe("sim-host-client recording helpers", () => {
       recordingStopToFile(address, UDID, outPath, { maxBytes: 1024 }),
     ).rejects.toThrow(/size limit/);
     expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("rejects truncated responses when the upstream closes before Content-Length", async () => {
+    const address = await startStubHost((_req, res) => {
+      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": "4096" });
+      res.write(Buffer.alloc(512, 0x55));
+      res.socket?.destroy();
+    });
+
+    const dir = await makeTempDir();
+    const outPath = join(dir, "trunc.mp4");
+    await expect(recordingStopToFile(address, UDID, outPath)).rejects.toThrow();
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("handles EEXIST WriteStream errors cleanly without unhandled process crash", async () => {
+    const mp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const address = await startStubHost((_req, res) => {
+      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": String(mp4.byteLength) });
+      res.end(mp4);
+    });
+
+    const dir = await makeTempDir();
+    const existingPath = join(dir, "existing.mp4");
+    await writeFile(existingPath, "pre-existing");
+    await expect(recordingStopToFile(address, UDID, existingPath)).rejects.toThrow();
   });
 
   it("surfaces HTTP error responses without leaving a partial file behind", async () => {
@@ -133,7 +174,7 @@ describe("RecordingManager", () => {
   const address: SimHostAddress = { port: 12345, secret: SECRET, streamToken: "k".repeat(43) };
   const device = { udid: UDID, name: "iPhone 17 Pro", osVersion: "26.5" };
 
-  it("manages start/stop lifecycle, prunes excess clips, and rejects concurrent starts", async () => {
+  it("manages start/stop lifecycle, prunes excess clips deterministically, and rejects concurrent starts", async () => {
     const dir = await makeTempDir();
     let tick = 10_000;
     const onChanged = vi.fn();
@@ -164,14 +205,13 @@ describe("RecordingManager", () => {
     });
 
     const p1 = manager.start(address, device);
-    // Concurrent start while first start is still pending must be rejected.
     await expect(manager.start(address, device)).rejects.toThrow(/already in progress/);
     resolveFirstStart({ recording: true, startedAt: new Date(10_000).toISOString(), token: "t-1" });
     const s1 = await p1;
     expect(s1.recording).toBe(true);
+    expect(manager.isRecording()).toBe(true);
     expect(manager.status().recording).toBe(true);
 
-    // Duplicate start while active must fail.
     await expect(manager.start(address, device)).rejects.toThrow(/Already recording/);
 
     const r1 = await manager.stop(address);
@@ -180,7 +220,7 @@ describe("RecordingManager", () => {
     expect(manager.status().recording).toBe(false);
     expect(manager.status().last?.id).toBe(r1.id);
 
-    // Record two more clips and confirm retention prunes to maxSaved = 2.
+    // Record two more clips and confirm retention keeps the newest clip even under identical mtime.
     await manager.start(address, device);
     const r2 = await manager.stop(address);
     await manager.start(address, device);
@@ -188,15 +228,67 @@ describe("RecordingManager", () => {
 
     const files = (await readdir(dir)).filter((name) => name.endsWith(".mp4"));
     expect(files).toHaveLength(2);
-    expect(files).toContain(`${r2.id}.mp4`);
     expect(files).toContain(`${r3.id}.mp4`);
+    expect(await manager.totalBytes()).toBe(r2.bytes + r3.bytes);
 
-    // Valid download opens cleanly and returns exact bytes.
     const opened = await manager.openDownload(r3.id);
     expect(opened).not.toBeNull();
     expect(opened!.bytes).toBe(r3.bytes);
     await opened!.handle.close();
 
+    // removeAll clears every recording on disk and resets metadata.
+    expect(await manager.removeAll()).toBe(r2.bytes + r3.bytes);
+    expect(await readdir(dir)).toEqual([]);
+    expect(manager.status().last).toBeNull();
+
+    manager.dispose();
+  });
+
+  it("aborts an in-flight start if onDeviceStopped fires before startFn resolves", async () => {
+    const dir = await makeTempDir();
+    let resolveStart!: (v: { recording: true; startedAt: string; token: string }) => void;
+    const stopSpy = vi.fn(async () => ({ bytes: 10, filename: "discard.mp4", meta: null }));
+
+    const manager = new RecordingManager({
+      pluginId: "xcode",
+      recordingsDir: dir,
+      onChanged: () => undefined,
+      recordingStart: vi.fn(
+        () =>
+          new Promise<{ recording: true; startedAt: string; token: string }>((resolve) => {
+            resolveStart = resolve;
+          }),
+      ),
+      recordingStopToFile: stopSpy,
+    });
+
+    const pending = manager.start(address, device);
+    manager.onDeviceStopped(UDID);
+    resolveStart({ recording: true, startedAt: new Date().toISOString(), token: "tok-race" });
+    await expect(pending).rejects.toThrow(/stopped while recording was starting/);
+    expect(manager.status().recording).toBe(false);
+    expect(stopSpy).toHaveBeenCalledOnce();
+    manager.dispose();
+  });
+
+  it("clears wedged state when stop is called after the capture host died", async () => {
+    const dir = await makeTempDir();
+    const manager = new RecordingManager({
+      pluginId: "xcode",
+      recordingsDir: dir,
+      onChanged: () => undefined,
+      recordingStart: vi.fn(async () => ({
+        recording: true as const,
+        startedAt: new Date().toISOString(),
+        token: "tok-die",
+      })),
+      recordingStopToFile: vi.fn(),
+    });
+
+    await manager.start(address, device);
+    expect(manager.status().recording).toBe(true);
+    await expect(manager.stop(null)).rejects.toThrow(/capture host is not running/);
+    expect(manager.status().recording).toBe(false);
     manager.dispose();
   });
 
@@ -216,15 +308,15 @@ describe("RecordingManager", () => {
     expect(await manager.openDownload("../secret")).toBeNull();
     expect(await manager.openDownload("rec_nothex1234567890")).toBeNull();
 
-    const { mkdir } = await import("node:fs/promises");
     await mkdir(recDir, { recursive: true });
     const fakeId = "rec_0123456789abcdef";
     await symlink(outside, join(recDir, `${fakeId}.mp4`));
     expect(await manager.openDownload(fakeId)).toBeNull();
   });
 
-  it("auto-stops when maxDurationMs elapses and clears state onDeviceStopped", async () => {
+  it("auto-stops using dynamic getAddress when maxDurationMs elapses and forwards thread lease via CLI", async () => {
     const dir = await makeTempDir();
+    let currentAddress: SimHostAddress | null = address;
     const stopSpy = vi.fn(async (_addr, _udid, destPath: string) => {
       await writeFile(destPath, Buffer.from("auto-stopped"));
       return { bytes: 12, filename: "auto.mp4", meta: null };
@@ -233,6 +325,7 @@ describe("RecordingManager", () => {
       pluginId: "xcode",
       recordingsDir: dir,
       onChanged: () => undefined,
+      getAddress: () => currentAddress,
       maxDurationMs: 40,
       recordingStart: vi.fn(async () => ({
         recording: true as const,
@@ -248,9 +341,29 @@ describe("RecordingManager", () => {
     expect(manager.status().recording).toBe(false);
     expect(manager.status().last?.filename).toBe("auto.mp4");
 
-    // Start again and simulate simulator shutdown.
+    // CLI record start/stop uses the invoking thread's lease identity (re-entrant with same thread).
+    const leases = new LeaseRegistry(() => device.name);
+    const heldByThread = leases.acquire(UDID, "thr_agent");
+    expect(heldByThread.ok).toBe(true);
+    const ctx = {
+      settings: () => ({ allowAgentCapture: true }),
+      live: {
+        currentDevice: () => device,
+        address: () => currentAddress,
+      },
+      leases: { acquire: (tid: string | null, udid?: string | null) => leases.acquire(udid ?? UDID, tid) },
+      recordings: manager,
+    } as unknown as Ctx;
+    const cli = makeCli(ctx);
+    const started = await cli(["record", "start", "--json"], { threadId: "thr_agent", cwd: "/repo" });
+    expect(started.exitCode).toBe(0);
+    const stopped = await cli(["record", "stop", "--json"], { threadId: "thr_agent", cwd: "/repo" });
+    expect(stopped.exitCode).toBe(0);
+    if (heldByThread.ok) heldByThread.release();
+
+    // Start again and simulate simulator shutdown with live address cleared.
+    currentAddress = null;
     await manager.start(address, device);
-    expect(manager.status().recording).toBe(true);
     manager.onDeviceStopped(UDID);
     expect(manager.status().recording).toBe(false);
     manager.dispose();

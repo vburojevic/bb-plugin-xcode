@@ -35,6 +35,7 @@ const SYSTEM_EXECUTABLES: Readonly<Record<string, string>> = {
   plutil: "/usr/bin/plutil",
   sips: "/usr/bin/sips",
   sw_vers: "/usr/bin/sw_vers",
+  swift: "/usr/bin/swift",
   "xcode-select": "/usr/bin/xcode-select",
   xcodebuild: "/usr/bin/xcodebuild",
   xcrun: "/usr/bin/xcrun",

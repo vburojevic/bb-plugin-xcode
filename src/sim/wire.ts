@@ -232,6 +232,10 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     isMac: true,
     log,
     publish: () => publish("live"),
+    canParkCapture: () => !recordings.isRecording(),
+    onSessionEnded: (udid) => {
+      recordings.onDeviceStopped(udid, live.address());
+    },
   });
   // Viewer samples are generation-scoped and opportunistically pruned. This
   // store owns no timer and dies with this plugin generation.
@@ -711,6 +715,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   const recordings = new RecordingManager({
     pluginId: bb.pluginId,
     recordingsDir: join(dataDir, "recordings"),
+    getAddress: () => live.address(),
     onChanged: () => publish("live"),
     onError: (message) => log("warn", message),
   });
@@ -1047,26 +1052,48 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       if (!RECORDING_ID_PATTERN.test(id)) {
         return context.text("Not found", 404);
       }
+      const reqSignal = (context.req as { raw?: { signal?: AbortSignal } }).raw?.signal;
+      if (reqSignal?.aborted) {
+        return context.text("Aborted", 499 as never);
+      }
       const opened = await recordings.openDownload(id);
       if (opened === null) {
         return context.text("This recording is no longer on disk.", 404);
       }
-      const safeFilename = /^[A-Za-z0-9._-]+$/.test(opened.filename)
-        ? opened.filename
-        : `simulator-${id}.mp4`;
-      const stream = Readable.toWeb(
-        opened.handle.createReadStream({ autoClose: true }),
-      ) as ReadableStream<Uint8Array>;
-      return new Response(stream, {
-        status: 200,
-        headers: {
-          "Content-Type": "video/mp4",
-          "Content-Length": String(opened.bytes),
-          "Content-Disposition": `attachment; filename="${safeFilename}"`,
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-        },
-      });
+      if (reqSignal?.aborted) {
+        await opened.handle.close().catch(() => undefined);
+        return context.text("Aborted", 499 as never);
+      }
+      const safeFilename = simhost.sanitizeRecordingFilename(
+        opened.filename,
+        `simulator-${id}.mp4`,
+      );
+      try {
+        const nodeStream = opened.handle.createReadStream({ autoClose: true });
+        if (reqSignal !== undefined) {
+          const onAbort = (): void => {
+            nodeStream.destroy();
+          };
+          reqSignal.addEventListener("abort", onAbort, { once: true });
+          nodeStream.once("close", () => {
+            reqSignal.removeEventListener("abort", onAbort);
+          });
+        }
+        const stream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Length": String(opened.bytes),
+            "Content-Disposition": `attachment; filename="${safeFilename}"`,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      } catch (error) {
+        await opened.handle.close().catch(() => undefined);
+        throw error;
+      }
     },
     { auth: "local" },
   );
