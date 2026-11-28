@@ -175,7 +175,10 @@ export function useStills(lookId?: string) {
   const setBaseline = useCallback(async () => {
     const current = snapshot.summary?.lookId;
     if (current == null) return;
-    await client.call("baselineSet", { lookId: current, threadId, projectId });
+    const result = (await client.call("baselineSet", { lookId: current, threadId, projectId })) as {
+      ok: boolean;
+    };
+    if (!result.ok) throw new Error("Could not set that run as the baseline.");
     refresh();
   }, [client, projectId, threadId]);
 
@@ -183,12 +186,13 @@ export function useStills(lookId?: string) {
     async (identity: string) => {
       const current = snapshot.summary?.lookId;
       if (current == null) return;
-      await client.call("stillsAcceptIdentity", {
+      const result = (await client.call("stillsAcceptIdentity", {
         lookId: current,
         identity,
         threadId,
         projectId,
-      });
+      })) as { ok: boolean };
+      if (!result.ok) throw new Error("Could not accept that preview as the baseline.");
       refresh();
     },
     [client, projectId, threadId],

@@ -913,15 +913,22 @@ async function checkLocalOutputContainment(
   out: string,
 ): Promise<string | null> {
   let realRoot: string;
-  let realBase: string;
   try {
     realRoot = await realpath(rootPath);
-    realBase = await realpath(base);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     // Unit tests with synthetic paths have no checkout on disk; fail closed on
     // any real filesystem error such as ELOOP or EACCES.
     return code === "ENOENT" ? null : "--out could not be verified inside this thread's checkout.";
+  }
+  let realBase: string;
+  try {
+    const confinedBase = await assertConfinedFsPath("--out", base, realRoot, realRoot);
+    realBase = await realpath(confinedBase);
+  } catch (error) {
+    return error instanceof Error
+      ? error.message
+      : "--out could not be verified inside this thread's checkout.";
   }
   if (!pathIsUnder(realBase, realRoot)) {
     return "--out must stay inside this thread's checkout.";

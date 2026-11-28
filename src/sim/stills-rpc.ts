@@ -186,9 +186,14 @@ export function makeStillsHandlers(ctx: Ctx) {
       threadId?: string | null;
       projectId?: string | null;
     }) {
-      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       const look = getLook(ctx.db, lookId);
-      if (scope === null || look === null || look.scopeKey !== scope.scope.scopeKey) {
+      if (look === null) return { ok: false };
+      const hints = cleanScopeHints({ threadId, projectId });
+      const hasExplicitHint = hints.threadId !== undefined || hints.projectId !== undefined;
+      const scope = await ctx.scopeForInvocation(
+        hasExplicitHint ? hints : { projectId: look.projectId },
+      );
+      if (scope === null || look.scopeKey !== scope.scope.scopeKey) {
         return { ok: false };
       }
       const approved = await ctx.confirmAction(
@@ -245,9 +250,14 @@ export function makeStillsHandlers(ctx: Ctx) {
       threadId?: string | null;
       projectId?: string | null;
     }) {
-      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       const look = getLook(ctx.db, lookId);
-      if (scope === null || look === null || look.scopeKey !== scope.scope.scopeKey) {
+      if (look === null) return { ok: false, replaced: null };
+      const hints = cleanScopeHints({ threadId, projectId });
+      const hasExplicitHint = hints.threadId !== undefined || hints.projectId !== undefined;
+      const scope = await ctx.scopeForInvocation(
+        hasExplicitHint ? hints : { projectId: look.projectId },
+      );
+      if (scope === null || look.scopeKey !== scope.scope.scopeKey) {
         return { ok: false, replaced: null };
       }
       const approved = await ctx.confirmAction(
@@ -560,11 +570,6 @@ function factsFor(
 // ---------------------------------------------------------------------------
 // Onboarding
 // ---------------------------------------------------------------------------
-
-export async function planOnboarding(ctx: Ctx, projectOverride: string | null, wait = false) {
-  const scope = await ctx.scopeForThread(null);
-  return planOnboardingForScope(ctx, scope, projectOverride, wait);
-}
 
 async function planOnboardingForScope(
   ctx: Ctx,

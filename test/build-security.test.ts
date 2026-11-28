@@ -146,6 +146,7 @@ describe("the tracked build execution boundary", () => {
     await expect(
       validateBuildArguments(["/usr/bin/xcodebuild", `OTHER_CFLAGS=-I${outside}`, "build"], root, root),
     ).rejects.toThrow(/build-setting path/);
+    symlinkSync(join(outside, "escaped.profraw"), join(root, "pwn"));
     for (const flagSetting of [
       `OTHER_CFLAGS=-iquote${outside}`,
       `OTHER_CFLAGS=-imacros${join(outside, "secret.h")}`,
@@ -153,10 +154,16 @@ describe("the tracked build execution boundary", () => {
       `OTHER_LDFLAGS=-Xlinker -map -Xlinker ${join(outside, "escaped.map")}`,
       `OTHER_CFLAGS=-fpass-plugin=${join(outside, "evil.dylib")}`,
       `OTHER_CFLAGS=-fmodules-cache-path=${outside}`,
+      `OTHER_CFLAGS=-fprofile-instr-generate=pwn`,
+      `OTHER_CFLAGS=-fprofile-instr-use=pwn`,
+      `OTHER_CFLAGS=-opwn`,
       `OTHER_CFLAGS=-MF${join(outside, "out.d")}`,
       `OTHER_CFLAGS=--config=${join(outside, "evil.cfg")}`,
       `OTHER_SWIFT_FLAGS=-plugin-path=${outside}`,
       `OTHER_SWIFT_FLAGS=-load-plugin-executable=${join(outside, "p")}#Mod`,
+      `OTHER_SWIFT_FLAGS=-external-plugin-path App#${join(outside, "evil-server")}`,
+      `OTHER_SWIFT_FLAGS=-external-plugin-path=App#${join(outside, "evil-server")}`,
+      `OTHER_SWIFT_FLAGS=-Xfrontend -load-resolved-plugin -Xfrontend App/lib#${join(outside, "evil")}#Mod`,
       `OTHER_CFLAGS=-o${join(outside, "out.o")}`,
     ]) {
       await expect(

@@ -80,6 +80,7 @@ const COMPILER_PATH_FLAGS = new Set([
   "-external-plugin-path",
   "-load-plugin-executable",
   "-load-plugin-library",
+  "-load-resolved-plugin",
   "-in-process-plugin-server-path",
   "-filelist",
   "-map",
@@ -103,12 +104,11 @@ const COMPILER_INLINE_PATH_PREFIXES = [
   "-L",
   "-F",
   "-B",
+  "-o",
+  "-T",
 ] as const;
 
 const PASSTHROUGH_WRAPPER_FLAGS = new Set(["-Xlinker", "-Xcc", "-Xswiftc", "-Xfrontend"]);
-
-const PATH_EQUALS_FLAG_SUFFIX =
-  /(?:path|dir|directory|file|files|root|map|plugin|config|executable|library|overlay|cache|output|input|list|header|headers)$/i;
 
 const DEFERRED_EXPANSION = /\$[A-Za-z_({]/;
 const MAX_SYMLINK_HOPS = 40;
@@ -393,23 +393,23 @@ function expandFlagTokens(tokens: readonly string[]): string[] {
   return expanded;
 }
 
-function stripPluginModuleSuffix(flag: string, value: string): string {
-  if (flag === "-load-plugin-executable" || flag === "-external-plugin-path") {
-    const hash = value.indexOf("#");
-    if (hash !== -1) return value.slice(0, hash);
+/**
+ * Validate a compiler/linker flag operand, splitting `#`-delimited plugin
+ * specifications (e.g. `-external-plugin-path <dir>#<server>` and
+ * `-load-resolved-plugin <lib>#<server>#<module>`) and leading `@` response
+ * prefixes so every path or bare symlink segment is confined to `realRoot`.
+ */
+async function assertConfinedFlagOperand(
+  raw: string,
+  realRoot: string,
+  realCwd: string,
+): Promise<void> {
+  if (raw === "") return;
+  for (const part of raw.split("#")) {
+    if (part === "") continue;
+    const candidate = part.startsWith("@") && part.length > 1 ? part.slice(1) : part;
+    await assertConfinedPath("A build-setting path", candidate, realRoot, realCwd);
   }
-  return value;
-}
-
-function looksPathLikeToken(value: string): boolean {
-  return (
-    isAbsolute(value) ||
-    value.startsWith(".") ||
-    value.startsWith("~") ||
-    value.startsWith("@") ||
-    value.includes("/") ||
-    value.includes("\\")
-  );
 }
 
 async function validateFlagSettingTokens(
@@ -424,30 +424,23 @@ async function validateFlagSettingTokens(
       throw new Error("A build-setting path may not contain deferred variable expansion.");
     }
     if (token.startsWith("@") && token.length > 1) {
-      await assertConfinedPath("A build-setting path", token.slice(1), realRoot, realCwd);
+      await assertConfinedFlagOperand(token.slice(1), realRoot, realCwd);
       continue;
     }
     if (COMPILER_PATH_FLAGS.has(token)) {
       const next = tokens[index + 1];
       if (next !== undefined) {
         index += 1;
-        const candidate = stripPluginModuleSuffix(token, next);
-        await assertConfinedPath("A build-setting path", candidate, realRoot, realCwd);
+        await assertConfinedFlagOperand(next, realRoot, realCwd);
       }
       continue;
     }
     if (token.startsWith("-")) {
       const equals = token.indexOf("=");
       if (equals !== -1) {
-        const flagPart = token.slice(0, equals);
         const rhs = token.slice(equals + 1);
-        if (rhs !== "" && (looksPathLikeToken(rhs) || PATH_EQUALS_FLAG_SUFFIX.test(flagPart))) {
-          for (const piece of rhs.split("=")) {
-            if (piece === "") continue;
-            const rawCandidate = piece.startsWith("@") && piece.length > 1 ? piece.slice(1) : piece;
-            const candidate = stripPluginModuleSuffix(flagPart, rawCandidate);
-            await assertConfinedPath("A build-setting path", candidate, realRoot, realCwd);
-          }
+        for (const piece of rhs.split("=")) {
+          await assertConfinedFlagOperand(piece, realRoot, realCwd);
         }
         continue;
       }
@@ -455,24 +448,23 @@ async function validateFlagSettingTokens(
         (prefix) => token.startsWith(prefix) && token.length > prefix.length,
       );
       if (inlinePrefix !== undefined) {
-        await assertConfinedPath(
-          "A build-setting path",
-          token.slice(inlinePrefix.length),
-          realRoot,
-          realCwd,
-        );
+        await assertConfinedFlagOperand(token.slice(inlinePrefix.length), realRoot, realCwd);
         continue;
       }
-      // Fail closed on any remaining `-flag` token that embeds a path-like
-      // substring (for example `-o/outside`, `--flag/outside`, `-Z../x`, `-Z~/x`).
-      if (token.includes("/") || token.includes("\\") || token.includes("~") || token.includes("..")) {
+      // Fail closed on any remaining `-flag` token that embeds a path-like or
+      // plugin-delimited substring.
+      if (
+        token.includes("/") ||
+        token.includes("\\") ||
+        token.includes("~") ||
+        token.includes("..") ||
+        token.includes("#")
+      ) {
         throw new Error("A build-setting path flag may not embed an unverified path.");
       }
       continue;
     }
-    if (looksPathLikeToken(token)) {
-      await assertConfinedPath("A build-setting path", token, realRoot, realCwd);
-    }
+    await assertConfinedFlagOperand(token, realRoot, realCwd);
   }
 }
 

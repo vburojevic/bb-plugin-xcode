@@ -420,6 +420,7 @@ describe("server-side destructive authorization", () => {
     mkdirSync(checkout, { recursive: true });
     mkdirSync(outside, { recursive: true });
     symlinkSync(join(outside, "escaped.jpg"), join(checkout, "escape.jpg"));
+    symlinkSync(join(outside, "nonexistent_dir"), join(checkout, "dangling_cwd"));
     const prompts: unknown[] = [];
     try {
       const harness = await load({
@@ -464,6 +465,14 @@ describe("server-side destructive authorization", () => {
       });
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("resolves through a path outside");
+
+      const danglingCwd = await harness.runCli(["shot", "--out", "pwn.jpg"], {
+        cwd: join(checkout, "dangling_cwd"),
+        threadId: "th_1",
+        projectId: "proj_1",
+      });
+      expect(danglingCwd.exitCode).toBe(1);
+      expect(danglingCwd.stderr).toContain("resolves through a path outside");
       expect(prompts).toHaveLength(0);
     } finally {
       rmSync(base, { recursive: true, force: true });
@@ -525,7 +534,6 @@ describe("server-side destructive authorization", () => {
     writeFileSync(join(projA, "README.md"), "A");
     writeFileSync(join(projB, "README.md"), "B");
     const prompts: Array<{ threadId?: string; title?: string; payload?: { facts?: string[] } }> = [];
-    const writes: Array<Record<string, unknown>> = [];
     try {
       const harness = await load({
         requestInput: async (req) => {
@@ -589,10 +597,7 @@ describe("server-side destructive authorization", () => {
             pathsExist: async () => ({ existence: {} }),
           },
           files: {
-            write: async (args: Record<string, unknown>) => {
-              writes.push(args);
-              return { outcome: "written" };
-            },
+            write: async () => ({ outcome: "written" }),
           },
         },
       });
@@ -655,13 +660,31 @@ describe("server-side destructive authorization", () => {
       expect(getBaseline(harness.db, scopeA.scopeKey, "device")?.lookId).toBe("lk_A1");
       expect(prompts.at(-1)?.payload?.facts?.[0]).toContain(projB);
 
-      // Sidebar calls (no threadId / projectId) still find the last active thread for the resolved project.
+      // Sidebar calls (no threadId / projectId) still find the last active thread for the look's project,
+      // including deep-linked looks from a non-first project (proj_B).
       harness.emitThreadEvent("thread.active", { thread: { id: "th_A", projectId: "proj_A" } });
+      harness.emitThreadEvent("thread.active", { thread: { id: "th_B", projectId: "proj_B" } });
       expect(await harness.callRpc("baselineSet", { lookId: "lk_A1" })).toEqual({
         ok: true,
         replaced: "aaaaaaa",
       });
       expect(prompts.at(-1)?.threadId).toBe("th_A");
+
+      expect(await harness.callRpc("baselineSet", { lookId: "lk_B1" })).toEqual({
+        ok: true,
+        replaced: null,
+      });
+      expect(prompts.at(-1)?.threadId).toBe("th_B");
+      expect(
+        await harness.callRpc("stillsAcceptIdentity", {
+          lookId: "lk_B1",
+          identity: "preview:Settings.png",
+        }),
+      ).toEqual({ ok: true });
+      expect(prompts.at(-1)?.threadId).toBe("th_B");
+      expect(getIdentityBaselines(harness.db, scopeB.scopeKey, "device").get("preview:Settings.png")?.lookId).toBe(
+        "lk_B1",
+      );
 
       // onboardApply confirms against proj_B, never proj_A.
       const onboarded = (await harness.callRpc("onboardApply", {
@@ -671,7 +694,6 @@ describe("server-side destructive authorization", () => {
       expect(onboarded.error).toBeNull();
       expect(prompts.at(-1)?.threadId).toBe("th_B");
       expect(prompts.at(-1)?.payload?.facts?.[0]).toContain(projB);
-      void writes;
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
