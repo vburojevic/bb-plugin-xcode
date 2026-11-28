@@ -16,7 +16,7 @@
  * part only in the browsers that felt like it — which is how "The stream
  * stopped" ended up over a video that was playing.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { liveVeil, metaLine, TONE_CLASS } from "./copy";
@@ -698,21 +698,43 @@ function LiveFrame({
   );
 
   const hasCrosshair = crosshair !== null;
-  const [, setLayoutTick] = useState(0);
-  useEffect(() => {
-    const node = frameRef.current;
-    if (!hasCrosshair || node === null || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => setLayoutTick((n) => n + 1));
-    observer.observe(node);
+  const [crosshairBoxes, setCrosshairBoxes] = useState<{
+    frame: { left: number; top: number; width: number; height: number };
+    canvas: { left: number; top: number; width: number; height: number };
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!hasCrosshair) {
+      setCrosshairBoxes(null);
+      return;
+    }
+    const frameNode = frameRef.current;
+    const canvasNode = canvasRef.current;
+    if (frameNode === null || canvasNode === null) {
+      setCrosshairBoxes(null);
+      return;
+    }
+    const measure = (): void => {
+      const f = frameNode.getBoundingClientRect();
+      const c = canvasNode.getBoundingClientRect();
+      setCrosshairBoxes({
+        frame: { left: f.left, top: f.top, width: f.width, height: f.height },
+        canvas: { left: c.left, top: c.top, width: c.width, height: c.height },
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(frameNode);
+    observer.observe(canvasNode);
     return () => observer.disconnect();
-  }, [hasCrosshair]);
+  }, [hasCrosshair, screen?.width, screen?.height]);
 
   const crosshairPos =
     crosshair === null
       ? null
       : crosshairStyle(
-          frameRef.current?.getBoundingClientRect() ?? null,
-          canvasRef.current?.getBoundingClientRect() ?? null,
+          crosshairBoxes?.frame ?? null,
+          crosshairBoxes?.canvas ?? null,
           screen,
           crosshair,
         );

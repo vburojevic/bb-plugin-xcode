@@ -93,7 +93,12 @@ export class DeviceQueue {
     };
 
     const current = this.running.get(job.key.udid) as Entry<T> | undefined;
-    if (current !== undefined && sameWork(current.key, job.key)) {
+    if (
+      current !== undefined &&
+      !current.controller.signal.aborted &&
+      !this.controller.signal.aborted &&
+      sameWork(current.key, job.key)
+    ) {
       return { promise: attachCaller(current), joined: true, queued: 0 };
     }
     const pending = (this.waiting.get(job.key.udid) ?? []) as Array<Entry<T>>;

@@ -35,7 +35,7 @@ import { makeCli, makeCliCommands } from "./cli.js";
 import { normalizeSettings, type RawSettings, type Settings } from "./settings.js";
 import { defaultDeps, platformProbe, runPreflight, type Preflight } from "./preflight.js";
 import { resolveSimHostPath } from "./sim-host-sup.js";
-import { gitHead, resolveScope } from "./scope.js";
+import { gitHead, remoteScope, resolveScope } from "./scope.js";
 import { locateCheckout, describeCheckoutLocation, resolveServerHostId } from "./hostcheck.js";
 import { LeaseRegistry } from "./lease.js";
 import { DeviceQueue } from "./queue.js";
@@ -368,25 +368,29 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
         if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
       }
 
+      // Where the checkout lives matters for both scope resolution and Stills:
+      // when the checkout is on another Mac, never shell out to local `git`
+      // against a path that does not belong to this server's filesystem.
+      const hosts = await bb.sdk.hosts.list();
+      const summaries = hosts.map((host) => ({ id: host.id, name: host.name }));
+      const resolvedHostId = await resolveHostId();
+      const location = locateCheckout(resolvedHostId, hostId, summaries);
+      const checkoutElsewhere = describeCheckoutLocation(location);
+
       const projectPath =
         settings.projectPath === ""
           ? null
           : `${checkoutPath.replace(/\/+$/, "")}/${settings.projectPath.replace(/^\/+/, "")}`;
-      const scope = await resolveScope({ checkoutPath, projectPath, projectId });
-
-      // Where the checkout lives matters for Stills, which builds on the
-      // server's own filesystem. Live is unaffected: it needs no checkout.
-      const hosts = await bb.sdk.hosts.list();
-      const summaries = hosts.map((host) => ({ id: host.id, name: host.name }));
-      const resolvedHostId = await resolveHostId();
+      const scope =
+        location.kind === "other-host"
+          ? remoteScope({ checkoutPath, projectPath, projectId })
+          : await resolveScope({ checkoutPath, projectPath, projectId });
 
       return {
         scope,
         projectId,
         hostId,
-        checkoutElsewhere: describeCheckoutLocation(
-          locateCheckout(resolvedHostId, hostId, summaries),
-        ),
+        checkoutElsewhere,
       };
     } catch (error) {
       log("warn", `could not resolve the project scope: ${describe(error)}`);
@@ -672,9 +676,9 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     live,
     driver,
     leases: {
-      acquire: (threadId) => {
-        const device = live.currentDevice();
-        return leases.acquire(device?.udid ?? "none", threadId);
+      acquire: (threadId, udid) => {
+        const key = udid ?? live.currentDevice()?.udid ?? "none";
+        return leases.acquire(key, threadId);
       },
     },
     log,
@@ -1074,7 +1078,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   // `bb.cli.register` is one-per-plugin, so these are handed to the host and
   // dispatched as `bb xcode sim <verb>` rather than registered here.
-  host.mountCli(makeCli(ctx), makeCliCommands(ctx));
+  const simCommands = makeCliCommands(ctx);
+  host.mountCli(makeCli(ctx, simCommands), simCommands);
 
   // ---------------------------------------------------------------------------
   // Teardown

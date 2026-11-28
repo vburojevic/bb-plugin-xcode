@@ -234,12 +234,11 @@ export function createCli(deps: CliDeps) {
     return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
   }
 
-  async function run(args: string[], ctx: CliContext): Promise<CliResult> {
-    const wait = args.includes("--wait");
-    const separator = args.indexOf("--");
-    const commandArgs = separator === -1
-      ? args.filter((arg) => arg !== "--wait")
-      : args.slice(separator + 1);
+  async function run(
+    input: { wait: boolean; commandArgs: readonly string[] },
+    ctx: CliContext,
+  ): Promise<CliResult> {
+    const { wait, commandArgs } = input;
     if (commandArgs.length === 0) {
       return {
         exitCode: 1,
@@ -364,8 +363,11 @@ export function createCli(deps: CliDeps) {
     };
   }
 
-  async function waitFor(args: string[], ctx: CliContext): Promise<CliResult> {
-    const id = args.find((arg) => !arg.startsWith("--"));
+  async function waitFor(
+    input: { id: string | undefined; timeoutSec: number | undefined },
+    ctx: CliContext,
+  ): Promise<CliResult> {
+    const { id, timeoutSec } = input;
     if (!id) {
       return {
         exitCode: 1,
@@ -376,10 +378,10 @@ export function createCli(deps: CliDeps) {
     if (!mayReadRun(deps.store.getRun(id), scope)) {
       return { exitCode: 1, stderr: `No run with id '${id}'.\n` };
     }
-    const seconds = Number(flag(args, "timeout"));
-    const timeoutMs = Number.isFinite(seconds) && seconds > 0
-      ? Math.min(seconds * 1000, MAX_WAIT_MS)
-      : MAX_WAIT_MS;
+    const timeoutMs =
+      timeoutSec !== undefined && Number.isFinite(timeoutSec) && timeoutSec > 0
+        ? Math.min(timeoutSec * 1000, MAX_WAIT_MS)
+        : MAX_WAIT_MS;
 
     const settled = await waitForVerdict(
       deps.store,
@@ -704,12 +706,8 @@ export function createCli(deps: CliDeps) {
       passthrough: true,
       async run({ options, positionals, passthrough }, ctx: PluginCliContext): Promise<CliResult> {
         deps.refreshProjectNames();
-        const cmdArgs = passthrough.length > 0 ? passthrough : positionals.command;
-        const rawArgs = [
-          ...(options.wait ? ["--wait"] : []),
-          ...(cmdArgs.length > 0 ? ["--", ...cmdArgs] : []),
-        ];
-        return run(rawArgs, ctx);
+        const commandArgs = [...positionals.command, ...passthrough];
+        return run({ wait: Boolean(options.wait), commandArgs }, ctx);
       },
     }),
     wait: cliCommand({
@@ -725,11 +723,7 @@ export function createCli(deps: CliDeps) {
       positionals: [{ name: "runId", description: "Run id to wait for" }],
       async run({ options, positionals }, ctx: PluginCliContext): Promise<CliResult> {
         deps.refreshProjectNames();
-        const rawArgs = [
-          ...(positionals.runId ? [positionals.runId] : []),
-          ...(options.timeout !== undefined ? ["--timeout", String(options.timeout)] : []),
-        ];
-        return waitFor(rawArgs, ctx);
+        return waitFor({ id: positionals.runId, timeoutSec: options.timeout }, ctx);
       },
     }),
     stop: cliCommand({
@@ -806,14 +800,110 @@ export function createCli(deps: CliDeps) {
     show,
     commands,
     async dispatch(argv: string[], ctx: CliContext): Promise<CliResult> {
-      return defined.run(argv, ctx as PluginCliContext);
+      return defined.run(normalizeRunArgv(argv), ctx as PluginCliContext);
     },
   };
 }
 
-function flag(args: readonly string[], name: string): string | null {
-  const index = args.indexOf(`--${name}`);
-  return index !== -1 && args[index + 1] ? args[index + 1]! : null;
+/**
+ * Preserve `bb xcode run [--wait] xcodebuild -scheme App build` without
+ * requiring an explicit `--` separator before flags meant for `xcodebuild`.
+ */
+export function normalizeRunArgv(argv: readonly string[]): string[] {
+  if (argv[0] !== "run" || argv.includes("--")) return [...argv];
+  let index = 1;
+  while (index < argv.length) {
+    const token = argv[index]!;
+    if (token === "--help" || token === "-h") return [...argv];
+    if (token === "--wait") {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-")) return [...argv];
+    return [...argv.slice(0, index), "--", ...argv.slice(index)];
+  }
+  return [...argv];
+}
+
+/**
+ * Compose the single `bb xcode` CLI registration from the tracker and simulator
+ * command tables, preserving `sim`/`sims` group help, alias normalization, and
+ * unavailable-simulator messaging regardless of trailing flags.
+ */
+export function buildMergedCli(
+  buildCommands: Record<string, PluginCliCommand>,
+  simCommands: Record<string, PluginCliCommand> | null,
+) {
+  const mergedCommands: Record<string, PluginCliCommand> = {
+    ...buildCommands,
+  };
+  if (simCommands !== null) {
+    for (const [verb, cmd] of Object.entries(simCommands)) {
+      const verbAliases = (cmd.aliases ?? []).flatMap((alias) => [
+        `sim ${alias}`,
+        `sims ${alias}`,
+      ]);
+      mergedCommands[`sim ${verb}`] = {
+        ...cmd,
+        aliases: [`sims ${verb}`, ...verbAliases],
+      };
+    }
+  } else {
+    mergedCommands.sim = cliCommand({
+      summary: "Look at, and touch, an iOS simulator",
+      aliases: ["sims"],
+      positionals: [
+        { name: "args", description: "Simulator subcommand", variadic: true },
+      ],
+      run() {
+        return {
+          exitCode: 1,
+          stderr: "Simulators are not available on this server.\n",
+        };
+      },
+    });
+  }
+
+  const defined = defineCli({
+    name: "xcode",
+    summary: "Track Xcode builds and tests, and drive the simulators they run on",
+    root: buildCommands.status,
+    commands: mergedCommands,
+    usageErrorExitCode: 1,
+  });
+
+  return {
+    ...defined,
+    async run(argv: string[], ctx: PluginCliContext): Promise<CliResult> {
+      const first = argv[0];
+      const second = argv[1];
+      if (first === "sim" || first === "sims") {
+        if (simCommands === null) {
+          return {
+            exitCode: 1,
+            stderr: "Simulators are not available on this server.\n",
+          };
+        }
+        if (argv.length === 1) {
+          return defined.run(["sim", "--help"], ctx);
+        }
+        if (first === "sims") {
+          return defined.run(["sim", ...argv.slice(1)], ctx);
+        }
+      } else if (first === "help" && (second === "sim" || second === "sims")) {
+        if (simCommands === null) {
+          return {
+            exitCode: 1,
+            stderr: "Simulators are not available on this server.\n",
+          };
+        }
+        if (second === "sims") {
+          return defined.run(["help", "sim", ...argv.slice(2)], ctx);
+        }
+      }
+      return defined.run(normalizeRunArgv(argv), ctx);
+    },
+  };
 }
 
 export function capOutput(text: string): string {

@@ -27,6 +27,8 @@ import {
   formatClock,
   formatDuration,
   formatLocation,
+  isSafeLineNumber,
+  isSafePosixHostPath,
   kindLabel,
   runTitle,
   statusLabel,
@@ -441,9 +443,10 @@ function IssuesTab({
     <ul className="flex flex-col gap-2" role="list">
       {findings.map((finding, index) => {
         const location = formatLocation(finding.filePath, finding.line);
-        const canLink = Boolean(
-          location && fileHostId && finding.filePath && finding.filePath.startsWith("/"),
-        );
+        const safePath = isSafePosixHostPath(finding.filePath)
+          ? finding.filePath
+          : null;
+        const canLink = Boolean(location && fileHostId && safePath);
         return (
           <li
             key={`${finding.filePath ?? "?"}:${finding.line ?? 0}:${index}`}
@@ -462,13 +465,14 @@ function IssuesTab({
                     target={{
                       kind: "host",
                       hostId: fileHostId!,
-                      path: finding.filePath!,
+                      path: safePath!,
                     }}
                     location={
-                      finding.line
+                      isSafeLineNumber(finding.line)
                         ? { kind: "line", line: finding.line, column: null }
                         : null
                     }
+                    title={safePath!}
                     className="truncate font-mono underline-offset-2 hover:text-foreground hover:underline"
                   >
                     {location}

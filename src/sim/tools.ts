@@ -35,6 +35,7 @@ import { getFrame, getLook } from "./frames.js";
 import { fitToBudget } from "./image.js";
 import { executeStep, MAX_STEPS, stepSchema, type ResolvePoint } from "./steps.js";
 import { describeMiss, findByLabel, flatten } from "./ax.js";
+import { findDeviceByNameOrUdid } from "./devices.js";
 import * as host from "./sim-host-client.js";
 import { formatHostStreamStatus, formatStreamHealth, LiveStreamStatsStore } from "./live-stream-stats.js";
 
@@ -58,7 +59,7 @@ export interface ToolResult {
 export const MAX_AGENT_IMAGE_FILE_BYTES = Math.floor(AGENT_IMAGE_BUDGET_BYTES * 3 / 4);
 
 export const captureParameters = z.object({
-  udid: z.string().optional(),
+  udid: z.string().max(128).optional(),
   label: z.string().max(120).optional(),
   settleMs: z.number().int().min(0).max(5000).optional(),
 });
@@ -149,33 +150,74 @@ export function makeCaptureTool(
     parameters: captureParameters,
     async execute(
       args: z.infer<typeof captureParameters>,
-      context: { threadId: string; signal?: AbortSignal },
+      context: Pick<PluginAgentToolContext, "threadId"> & {
+        projectId?: string;
+        signal?: AbortSignal;
+      },
     ): Promise<ToolResult> {
       if (!ctx.settings().allowAgentCapture) {
         return textError("Simulator agent access is disabled in Xcode plugin settings.");
       }
-      const lease = ctx.leases.acquire(context.threadId);
+      const threadId = context?.threadId?.trim();
+      if (!threadId) {
+        return textError("Xcode Simulators requires a calling thread to capture a simulator.");
+      }
+      if (context.signal?.aborted) return textError("Capture aborted.");
+
+      const liveDevice = ctx.live.state().device;
+      const wantedUdid = args.udid?.trim() ?? "";
+      let leaseUdid: string | null = liveDevice?.udid ?? null;
+      let targetingOtherDevice = false;
+      if (wantedUdid !== "") {
+        if (liveDevice !== null && liveDevice.udid.toLowerCase() === wantedUdid.toLowerCase()) {
+          leaseUdid = liveDevice.udid;
+        } else {
+          targetingOtherDevice = true;
+          let resolved = wantedUdid;
+          if (typeof ctx.driver?.list === "function") {
+            try {
+              const devices = await ctx.driver.list(context.signal);
+              const matched = findDeviceByNameOrUdid(devices, wantedUdid);
+              if (matched !== null) {
+                resolved = matched.udid;
+                if (liveDevice !== null && liveDevice.udid.toLowerCase() === matched.udid.toLowerCase()) {
+                  targetingOtherDevice = false;
+                }
+              }
+            } catch {
+              // Let captureNow surface device errors consistently.
+            }
+          }
+          leaseUdid = resolved;
+        }
+      }
+
+      const lease = ctx.leases.acquire(threadId, leaseUdid);
       if (!lease.ok) return textError(lease.reason);
 
       try {
         const result = await deps.capture(ctx, args.label ?? null, args.settleMs, {
-          threadId: context.threadId,
+          threadId,
+          ...(context.projectId !== undefined ? { projectId: context.projectId } : {}),
           ...(args.udid !== undefined ? { udid: args.udid } : {}),
           ...(context.signal !== undefined ? { signal: context.signal } : {}),
         });
         const image = await deps.encode(ctx, result.frameId);
-        const hostStatus = await currentHostStreamStatus(ctx, deps.status ?? host.streamStatus);
         // The text stands alone. If the image had to be dropped, the caller
         // still learns what happened and where to look.
         const captureText =
           image === null
             ? `${result.summary} The frame was saved but could not be downscaled for this reply — open the Xcode panel to see it.`
             : result.summary;
-        // The durable JPEG came from the capture host independently of the
-        // viewer canvas. Correlation belongs in text only: changing capture
-        // bytes here would quietly turn pixel evidence into a stream grab.
-        const hostText = hostStatus === null ? "" : ` ${formatHostStreamStatus(hostStatus)}`;
-        const text = `${captureText} ${formatStreamHealth(currentStreamHealth(ctx, streamStats))}${hostText}`;
+        let text = captureText;
+        if (!targetingOtherDevice) {
+          const hostStatus = await currentHostStreamStatus(ctx, deps.status ?? host.streamStatus);
+          // The durable JPEG came from the capture host independently of the
+          // viewer canvas. Correlation belongs in text only: changing capture
+          // bytes here would quietly turn pixel evidence into a stream grab.
+          const hostText = hostStatus === null ? "" : ` ${formatHostStreamStatus(hostStatus)}`;
+          text = `${captureText} ${formatStreamHealth(currentStreamHealth(ctx, streamStats))}${hostText}`;
+        }
         const content: ToolContent[] = [{ type: "text", text }];
         if (image !== null) {
           content.push({ type: "image", data: image.data, mimeType: image.mimeType });
@@ -317,16 +359,32 @@ export function makeDriveTool(ctx: Ctx) {
     parameters: driveParameters,
     async execute(
       args: z.infer<typeof driveParameters>,
-      context: { threadId: string; signal?: AbortSignal },
+      context: Pick<PluginAgentToolContext, "threadId"> & {
+        projectId?: string;
+        signal?: AbortSignal;
+      },
     ): Promise<ToolResult> {
       if (!ctx.settings().allowAgentCapture) {
         return textError("Simulator agent access is disabled in Xcode plugin settings.");
       }
+      const threadId = context?.threadId?.trim();
+      if (!threadId) {
+        return textError("Xcode Simulators requires a calling thread to drive the simulator.");
+      }
       if (context.signal?.aborted) return textError("Drive aborted.");
+      if (context.projectId !== undefined && typeof ctx.scopeForInvocation === "function") {
+        const scope = await ctx.scopeForInvocation({
+          threadId,
+          projectId: context.projectId,
+        });
+        if (scope === null || scope.projectId !== context.projectId) {
+          return textError("Xcode Simulators could not work out which project this is.");
+        }
+      }
       const device = ctx.live.currentDevice();
       if (device === null) return textError("No simulator is running.");
 
-      const lease = ctx.leases.acquire(context.threadId);
+      const lease = ctx.leases.acquire(threadId, device.udid);
       if (!lease.ok) return textError(lease.reason);
 
       const resolver = makeResolver(ctx, device.udid, context.signal);
@@ -367,7 +425,8 @@ export function makeDriveTool(ctx: Ctx) {
 
         if (context.signal?.aborted) return textError("Drive aborted.");
         const result = await captureNow(ctx, args.label ?? null, undefined, {
-          threadId: context.threadId,
+          threadId,
+          ...(context.projectId !== undefined ? { projectId: context.projectId } : {}),
           signal: context.signal,
         });
         const image = await encodeForModel(ctx, result.frameId);
@@ -388,7 +447,7 @@ export function makeDriveTool(ctx: Ctx) {
 
 export const stillsParameters = z.object({
   scope: z.enum(["changed", "all"]).optional(),
-  device: z.string().optional(),
+  device: z.string().max(128).optional(),
 });
 
 export const STILLS_INSTRUCTIONS =

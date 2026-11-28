@@ -347,33 +347,32 @@ export class HostBuilds {
     signal?: AbortSignal,
   ): Promise<StartBuildResult> {
     throwIfAborted(signal);
-    const pending = this.pendingStarts.get(request.buildId);
-    if (pending) return pending;
-    const attempt = this.startOnce(request, hooks, signal).finally(() => {
-      this.pendingStarts.delete(request.buildId);
-    });
-    this.pendingStarts.set(request.buildId, attempt);
-    return attempt;
+    let attempt = this.pendingStarts.get(request.buildId);
+    if (!attempt) {
+      // Never bind a shared in-flight start to one caller's abort signal, so a
+      // single disconnected caller cannot poison a joined caller for the same buildId.
+      attempt = this.startOnce(request, hooks).finally(() => {
+        this.pendingStarts.delete(request.buildId);
+      });
+      this.pendingStarts.set(request.buildId, attempt);
+    }
+    return raceAbort(attempt, signal);
   }
 
   private async startOnce(
     request: StartRequest,
     hooks: WorkerHooks,
-    signal?: AbortSignal,
   ): Promise<StartBuildResult> {
-    throwIfAborted(signal);
     const { buildId } = request;
     await this.adoptAll(hooks);
-    throwIfAborted(signal);
     const existing = await this.recordFor(buildId, hooks);
     if (existing) return { ok: true, buildId, ...startedOf(existing) };
     if (await exists(join(this.dirFor(buildId), LAUNCH_FILE))) {
       // Launched, but not yet confirmed: starting it again would run it twice.
       throw new Error(`Build ${buildId} is still launching on this Mac.`);
     }
-    const checked = await this.validate(request, signal);
+    const checked = await this.validate(request);
     if (!checked.ok) return checked;
-    throwIfAborted(signal);
 
     if (!this.claimSlot(buildId)) {
       return {
@@ -1043,13 +1042,17 @@ export class HostBuilds {
     }
 
     throwIfAborted(signal);
-    const tool = await (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool", signal));
-    if (signal?.aborted) {
-      if (!tool) this.tool = null;
-      throw abortError(signal);
-    }
+    const toolPromise = (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool")
+      .then((found) => {
+        if (!found) this.tool = null;
+        return found;
+      })
+      .catch((error: unknown) => {
+        this.tool = null;
+        throw error;
+      }));
+    const tool = await raceAbort(toolPromise, signal);
     if (!tool) {
-      this.tool = null; // Xcode may be selected later; ask again next time.
       return { status: "unavailable", reason: "xcresulttool was not found on this Mac." };
     }
     const query = this.deps.xcresult ?? xcresultJson;
@@ -1231,6 +1234,25 @@ function abortError(signal: AbortSignal): Error {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError(signal);
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /** Incremental reader for a growing NDJSON stream file. */

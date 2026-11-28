@@ -35,11 +35,16 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept, onZoom }: DiffTilePro
   const ratio = row.diffRatio;
   const headSrc = frame === null ? null : (frame.thumbUrl ?? frame.url);
   const baseSrc = row.baseUrl;
-  const canCompare = row.status !== "layout-changed" && baseSrc !== null && headSrc !== null;
-  const showingBase = canCompare && (heldBase || pinnedBase);
   const headBroken = headSrc !== null && brokenHeadUrl === headSrc;
   const baseBroken = baseSrc !== null && brokenBaseUrl === baseSrc;
   const maskBroken = row.maskUrl !== null && brokenMaskUrl === row.maskUrl;
+  const canCompare =
+    row.status !== "layout-changed" &&
+    baseSrc !== null &&
+    headSrc !== null &&
+    !headBroken &&
+    !baseBroken;
+  const showingBase = canCompare && (heldBase || pinnedBase);
 
   return (
     <figure className="group relative overflow-hidden rounded-md border">
@@ -114,11 +119,9 @@ export function DiffTile({ row, onOpenFilmstrip, onAccept, onZoom }: DiffTilePro
                   src={row.maskUrl}
                   alt=""
                   aria-hidden
+                  data-hidden={showingBase ? "true" : undefined}
                   onError={() => setBrokenMaskUrl(row.maskUrl)}
-                  className={cn(
-                    "bbxs-mask bbxs-tile-crossfade",
-                    showingBase ? "opacity-0" : undefined,
-                  )}
+                  className="bbxs-mask bbxs-tile-crossfade"
                 />
               ) : null}
             </>

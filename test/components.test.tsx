@@ -115,12 +115,14 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
 }));
 
 import { RunDetailPanel } from "../app/RunDetailPanel";
+import { isSafeLineNumber, isSafePosixHostPath } from "../app/format";
 import { ActivityBanner as SimulatorBanner } from "../app/sim/ActivityBanner";
 import { DiffTile } from "../app/sim/DiffTile";
 import { FilmStrip } from "../app/sim/FilmStrip";
+import { FramesStrip, type StripFrame } from "../app/sim/FramesStrip";
 import { ControlBar } from "../app/sim/ControlBar";
 import { EraseDialog } from "../app/sim/EraseDialog";
-import { XcodeThreadRowBadge } from "../app/ThreadRowMetadata";
+import { useXcodeThreadRowMetadata, XcodeThreadRowBadge } from "../app/ThreadRowMetadata";
 import type { VerdictRow } from "../app/sim/useStills";
 import type { LiveState } from "../app/sim/useLive";
 
@@ -202,6 +204,7 @@ describe("RunDetailPanel", () => {
     const fileLink = await screen.findByRole("link", { name: "App.swift:42" });
     expect(fileLink.getAttribute("data-file-target")).toContain("host_primary");
     expect(fileLink.getAttribute("data-file-line")).toBe("42");
+    expect(fileLink.getAttribute("title")).toBe("/repo/Sources/App.swift");
 
     // Switch to Command tab and click Copy.
     const commandTab = screen.getByRole("tab", { name: "Command" });
@@ -215,6 +218,20 @@ describe("RunDetailPanel", () => {
         text: "xcodebuild -scheme Almanac build",
       });
     });
+  });
+
+  it("refuses FileLink for unsafe host paths (UNC, traversal, control chars)", () => {
+    expect(isSafePosixHostPath("/repo/Sources/App.swift")).toBe(true);
+    expect(isSafePosixHostPath("//attacker/share/App.swift")).toBe(false);
+    expect(isSafePosixHostPath("/repo/../etc/passwd")).toBe(false);
+    expect(isSafePosixHostPath("/repo/./App.swift")).toBe(false);
+    expect(isSafePosixHostPath("/repo/App\x00.swift")).toBe(false);
+    expect(isSafePosixHostPath("/repo/App\\name.swift")).toBe(false);
+    expect(isSafePosixHostPath("relative/App.swift")).toBe(false);
+    expect(isSafeLineNumber(1)).toBe(true);
+    expect(isSafeLineNumber(0)).toBe(false);
+    expect(isSafeLineNumber(-4)).toBe(false);
+    expect(isSafeLineNumber(Number.NaN)).toBe(false);
   });
 });
 
@@ -300,14 +317,29 @@ describe("DiffTile", () => {
     const onAccept = vi.fn();
     const onZoom = vi.fn();
 
-    withTooltips(
+    const { container } = withTooltips(
       <DiffTile row={row} onOpenFilmstrip={onFilmstrip} onAccept={onAccept} onZoom={onZoom} />,
     );
+
+    const maskImg = container.querySelector("img.bbxs-mask") as HTMLImageElement;
+    expect(maskImg.getAttribute("data-hidden")).toBeNull();
 
     const toggle = screen.getByRole("button", { name: "After" });
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(toggle);
     expect(screen.getByRole("button", { name: "Before" }).getAttribute("aria-pressed")).toBe("true");
+    expect(maskImg.getAttribute("data-hidden")).toBe("true");
+
+    // Space key on the tile container toggles back to After.
+    const compareRegion = screen.getByRole("button", { name: /HomeView: showing before baseline/ });
+    fireEvent.keyDown(compareRegion, { key: " " });
+    expect(screen.getByRole("button", { name: "After" }).getAttribute("aria-pressed")).toBe("false");
+    expect(maskImg.getAttribute("data-hidden")).toBeNull();
+
+    // If the base image fails to load, Before/After comparison disables cleanly.
+    const baseImg = container.querySelector('img[src="/api/base/1"]') as HTMLImageElement;
+    fireEvent.error(baseImg);
+    expect(screen.queryByRole("button", { name: "After" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Zoom" }));
     fireEvent.click(screen.getByRole("button", { name: "Filmstrip" }));
@@ -316,6 +348,38 @@ describe("DiffTile", () => {
     expect(onZoom).toHaveBeenCalledTimes(1);
     expect(onFilmstrip).toHaveBeenCalledTimes(1);
     expect(onAccept).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("FramesStrip", () => {
+  const makeFrame = (id: string): StripFrame => ({
+    id,
+    lookId: "lk_1",
+    displayName: id,
+    width: 390,
+    height: 844,
+    foregroundBundleId: "com.example.App",
+    capturedAt: 1_000,
+    url: `/img/${id}`,
+    thumbUrl: `/thumb/${id}`,
+  });
+
+  it("keeps the lightbox pinned to the same frame id when a newer capture prepends", () => {
+    const f1 = makeFrame("fr_1");
+    const f2 = makeFrame("fr_2");
+    const { rerender } = withTooltips(<FramesStrip frames={[f1]} now={2_000} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Captured while App/ }));
+    expect(screen.getByRole("dialog").querySelector("img")?.getAttribute("src")).toBe("/img/fr_1");
+
+    // A new capture prepends at index 0; the lightbox must stay on fr_1 (now 2 / 2).
+    rerender(
+      <TooltipProvider>
+        <FramesStrip frames={[f2, f1]} now={3_000} />
+      </TooltipProvider>,
+    );
+    expect(screen.getByRole("dialog").querySelector("img")?.getAttribute("src")).toBe("/img/fr_1");
+    expect(screen.getByText("2 / 2")).toBeTruthy();
   });
 });
 
@@ -485,5 +549,44 @@ describe("XcodeThreadRowBadge", () => {
     );
     expect(screen.queryByText("Almanac")).toBeNull();
     expect(screen.queryByText("Building")).toBeNull();
+  });
+
+  it("invalidates in-flight threadStatuses responses when the sidebar thread list empties", async () => {
+    let resolvePending!: (value: unknown) => void;
+    rpcCallMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
+    function Harness({ ids }: { ids: string[] }) {
+      const data = useXcodeThreadRowMetadata({
+        threads: ids.map((id) => ({ id }) as never),
+      });
+      return <span data-testid="keys">{Object.keys(data).join(",")}</span>;
+    }
+
+    const { rerender } = render(<Harness ids={["t1"]} />);
+    expect(rpcCallMock).toHaveBeenCalledWith("threadStatuses", { threadIds: ["t1"] });
+
+    // Empty the thread list before the RPC resolves.
+    rerender(<Harness ids={[]} />);
+    resolvePending({
+      statuses: {
+        t1: {
+          runId: "r1",
+          status: "running",
+          kind: "build",
+          scheme: "Almanac",
+          errorCount: 0,
+          warningCount: 0,
+          testFailed: null,
+          startedAt: 100,
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.getByTestId("keys").textContent).toBe("");
   });
 });

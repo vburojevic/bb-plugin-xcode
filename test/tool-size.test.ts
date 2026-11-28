@@ -72,11 +72,12 @@ describe("agent tool sizes", () => {
     }));
     const encode = vi.fn(async () => ({ data: "/9j/2Q==", mimeType: "image/jpeg", bytes: 4 }));
     const release = vi.fn();
+    const acquire = vi.fn(() => ({ ok: true as const, release }));
     const ctx = {
       settings: () => ({ allowAgentCapture: true }),
-      leases: { acquire: () => ({ ok: true as const, release }) },
+      leases: { acquire },
       live: {
-        state: () => ({ device: null, generation: 1 }),
+        state: () => ({ device: { udid: "LIVE-UDID" }, generation: 1 }),
         address: () => null,
       },
     } as unknown as Ctx;
@@ -85,16 +86,53 @@ describe("agent tool sizes", () => {
       capture: capture as never,
       encode: encode as never,
     });
-    await tool.execute(
+    const res = await tool.execute(
       { udid: "TARGET-UDID", label: "after tap", settleMs: 100 },
-      { threadId: "thr_42", signal: controller.signal },
+      { threadId: "thr_42", projectId: "proj_1", signal: controller.signal },
     );
+    expect(acquire).toHaveBeenCalledWith("thr_42", "TARGET-UDID");
     expect(capture).toHaveBeenCalledWith(ctx, "after tap", 100, {
       threadId: "thr_42",
+      projectId: "proj_1",
       udid: "TARGET-UDID",
       signal: controller.signal,
     });
+    // Non-live target capture omits the live stream's unrelated health text.
+    const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+    expect(text).toBe("com.example.App is in the foreground on iPhone.");
     expect(release).toHaveBeenCalledOnce();
+
+    // Blank threadId is rejected before acquiring a lease.
+    const missing = await tool.execute({}, { threadId: "   " });
+    expect(missing.isError).toBe(true);
+    expect(acquire).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces calling thread and projectId validation in simulator_drive", async () => {
+    const scopeForInvocation = vi.fn(async () => ({
+      projectId: "proj_other",
+      checkoutElsewhere: null,
+      scope: { scopeKey: "k", repoKey: "r", repoKeySource: "project" as const, subPath: "", checkoutPath: "/repo" },
+    }));
+    const acquire = vi.fn(() => ({ ok: true as const, release: vi.fn() }));
+    const ctx = {
+      settings: () => ({ allowAgentCapture: true }),
+      scopeForInvocation,
+      leases: { acquire },
+      live: { currentDevice: () => ({ udid: "U1", name: "iPhone", osVersion: "26.5" }) },
+    } as unknown as Ctx;
+
+    const tool = makeDriveTool(ctx);
+    const noThread = await tool.execute({ steps: [{ kind: "wait", ms: 100 }] }, { threadId: "" });
+    expect(noThread.isError).toBe(true);
+    expect(acquire).not.toHaveBeenCalled();
+
+    const wrongProject = await tool.execute(
+      { steps: [{ kind: "wait", ms: 100 }] },
+      { threadId: "thr_1", projectId: "proj_expected" },
+    );
+    expect(wrongProject.isError).toBe(true);
+    expect(acquire).not.toHaveBeenCalled();
   });
 
   it("uses accurate omission copy when simulator_stills runs with scope all", async () => {

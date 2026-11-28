@@ -68,7 +68,7 @@ export interface Ctx {
    * simulator, and a person tapping while an agent drives interleaves exactly
    * the same way two agents do.
    */
-  leases: { acquire(threadId: string | null): LeaseOutcome };
+  leases: { acquire(threadId: string | null, udid?: string | null): LeaseOutcome };
   log(level: "info" | "warn" | "error", message: string): void;
   publish(kind: "look" | "live"): void;
   /**

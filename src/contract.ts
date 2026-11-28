@@ -228,7 +228,7 @@ export const rpcContract = defineRpcContract({
   threadStatuses: {
     input: z
       .object({
-        threadIds: z.array(z.string().min(1)).max(200),
+        threadIds: z.array(z.string().min(1).max(200)).max(200),
       })
       .strict(),
     output: z.object({

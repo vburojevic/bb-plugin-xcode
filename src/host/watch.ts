@@ -260,13 +260,17 @@ export class HostWatch {
     throwIfAborted(signal);
     if (!(await isFinalized(path))) return { status: "pending" };
     throwIfAborted(signal);
-    const tool = await (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool", signal));
-    if (signal?.aborted) {
-      if (!tool) this.tool = null;
-      throw abortError(signal);
-    }
+    const toolPromise = (this.tool ??= (this.deps.findTool ?? findDeveloperTool)("xcresulttool")
+      .then((found) => {
+        if (!found) this.tool = null;
+        return found;
+      })
+      .catch((error: unknown) => {
+        this.tool = null;
+        throw error;
+      }));
+    const tool = await raceAbort(toolPromise, signal);
     if (!tool) {
-      this.tool = null; // Xcode may be selected later; ask again next time.
       return { status: "unavailable", reason: "xcresulttool was not found on this Mac." };
     }
     const query = this.deps.xcresult ?? xcresultJson;
@@ -436,4 +440,23 @@ function abortError(signal: AbortSignal): Error {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError(signal);
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }

@@ -291,6 +291,39 @@ export function formatLocation(
   return line === null ? name : `${name}:${line}`;
 }
 
+/**
+ * Validate a finding's file path before handing it to `experimental_FileLink`.
+ *
+ * Rejects UNC prefixes (`//host/share`), backslashes, control characters, NUL
+ * bytes, and `.` / `..` traversal segments so untrusted compiler diagnostics
+ * can only target normalized absolute POSIX paths.
+ */
+export function isSafePosixHostPath(
+  path: string | null | undefined,
+): path is string {
+  if (typeof path !== "string" || path.length < 2 || path.length > 4096) {
+    return false;
+  }
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) {
+    return false;
+  }
+  for (let i = 0; i < path.length; i += 1) {
+    const code = path.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  const segments = path.slice(1).split("/");
+  return segments.every(
+    (segment) => segment !== "" && segment !== "." && segment !== "..",
+  );
+}
+
+/** Validate a 1-based line number before passing it to `experimental_FileLink`. */
+export function isSafeLineNumber(
+  line: number | null | undefined,
+): line is number {
+  return typeof line === "number" && Number.isSafeInteger(line) && line >= 1;
+}
+
 /** Display title for a run — scheme first, never a full path. */
 export function runTitle(run: {
   scheme: string | null;

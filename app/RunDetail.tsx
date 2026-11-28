@@ -15,6 +15,8 @@ import {
   formatDuration,
   basename,
   formatLocation,
+  isSafeLineNumber,
+  isSafePosixHostPath,
   kindLabel,
   phaseLabel,
 } from "./format";
@@ -183,9 +185,10 @@ export function RunDetail({
           <ul className="space-y-1">
             {findings.map((finding, index) => {
               const location = formatLocation(finding.filePath, finding.line);
-              const canLink = Boolean(
-                location && fileHostId && finding.filePath && finding.filePath.startsWith("/"),
-              );
+              const safePath = isSafePosixHostPath(finding.filePath)
+                ? finding.filePath
+                : null;
+              const canLink = Boolean(location && fileHostId && safePath);
               return (
                 <li
                   key={`f${index}`}
@@ -196,13 +199,14 @@ export function RunDetail({
                       target={{
                         kind: "host",
                         hostId: fileHostId!,
-                        path: finding.filePath!,
+                        path: safePath!,
                       }}
                       location={
-                        finding.line
+                        isSafeLineNumber(finding.line)
                           ? { kind: "line", line: finding.line, column: null }
                           : null
                       }
+                      title={safePath!}
                       className="bbx-text shrink-0 font-mono font-medium underline-offset-2 hover:underline"
                     >
                       {location}

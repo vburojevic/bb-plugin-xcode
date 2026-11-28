@@ -54,12 +54,65 @@ describe("panel input RPCs honour LeaseRegistry", () => {
     // Once the agent releases the lease, panel touches succeed again.
     if (agentLease.ok) agentLease.release();
     expect(await handlers.liveTouch({ phase: "begin", x: 0.5, y: 0.5 })).toEqual({ ok: true });
+    // While the panel drag is open (between begin and end), an agent cannot interleave.
+    expect(leases.acquire("U1", "thr_agent").ok).toBe(false);
+    // Lifting the finger releases the panel gesture lease cleanly.
     expect(
       await handlers.liveStream({
         events: [{ kind: "touch", phase: "end", x: 0.5, y: 0.5, t: 20 }],
       }),
     ).toEqual({ ok: true });
+    const reacquired = leases.acquire("U1", "thr_agent");
+    expect(reacquired.ok).toBe(true);
+    if (reacquired.ok) reacquired.release();
+
+    // Multi-batch liveStream drag holds the lease across move batches until end.
+    expect(
+      await handlers.liveStream({
+        events: [{ kind: "touch", phase: "begin", x: 0.2, y: 0.2, t: 30 }],
+      }),
+    ).toEqual({ ok: true });
+    expect(leases.acquire("U1", "thr_agent").ok).toBe(false);
+    expect(
+      await handlers.liveStream({
+        events: [{ kind: "touch", phase: "move", x: 0.3, y: 0.3, t: 40 }],
+      }),
+    ).toEqual({ ok: true });
+    expect(leases.acquire("U1", "thr_agent").ok).toBe(false);
+    expect(
+      await handlers.liveStream({
+        events: [{ kind: "touch", phase: "end", x: 0.4, y: 0.4, t: 50 }],
+      }),
+    ).toEqual({ ok: true });
+    const afterDrag = leases.acquire("U1", "thr_agent");
+    expect(afterDrag.ok).toBe(true);
+    if (afterDrag.ok) afterDrag.release();
+
     expect(touchSpy).toHaveBeenCalledTimes(1);
-    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(streamSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("parses cached booted simulator platforms and bare versions cleanly in simPick fallback", async () => {
+    const ctx = {
+      pluginId: "xcode",
+      live: {
+        devices: async () => {
+          throw new Error("simctl busy");
+        },
+        state: () => ({ device: null }),
+      },
+      bootedSimulators: () => [
+        { udid: "W1", name: "Apple Watch Ultra", os: "watchOS 11.2" },
+        { udid: "V1", name: "Apple Vision Pro", os: "xrOS 2.2" },
+        { udid: "I1", name: "iPhone 17 Pro", os: "iOS 26.5" },
+      ],
+      recentDestinations: () => [],
+      scopeForInvocation: async () => null,
+    } as unknown as Ctx;
+
+    const handlers = makeRpcHandlers(ctx);
+    const picked = await handlers.simPick({ threadId: null });
+    expect(picked.device).toEqual({ udid: "I1", name: "iPhone 17 Pro", osVersion: "26.5" });
+    expect(picked.alternatives).toEqual([{ udid: "I1", name: "iPhone 17 Pro", osVersion: "26.5" }]);
   });
 });

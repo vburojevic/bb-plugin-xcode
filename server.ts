@@ -14,10 +14,10 @@
  */
 
 
-import { cliCommand, defineCli, type BbPluginApi, type PluginCliCommand } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginCliCommand } from "@get-bb/plugin-sdk";
 
 import { XCODE_CHANNEL } from "./src/channel";
-import { createCli } from "./src/cli";
+import { buildMergedCli, createCli } from "./src/cli";
 import { rpcContract } from "./src/contract";
 import { Collector, type CollectorProject } from "./src/collector";
 import { DtoMapper } from "./src/dto";
@@ -533,7 +533,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   // until these land; the publish corrects any panel that asked too early.
   shimInstalledCached();
   detach(async () => {
-    await resolveHostId().catch(() => null);
+    const resolved = await resolveHostId().catch(() => null);
+    if (!disposed && resolved !== null) publishSoon();
   });
   detach(async () => {
     const available = await collector.isXcodeAvailable();
@@ -1002,39 +1003,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   // ------------------------------------------------------------------- CLI
 
-  const mergedCommands: Record<string, PluginCliCommand> = {
-    ...cli.commands,
-  };
-  if (simCli.commands !== null) {
-    for (const [verb, cmd] of Object.entries(simCli.commands)) {
-      mergedCommands[`sim ${verb}`] = {
-        ...cmd,
-        aliases: [`sims ${verb}`, ...(cmd.aliases ?? [])],
-      };
-    }
-  } else {
-    mergedCommands.sim = cliCommand({
-      summary: "Look at, and touch, an iOS simulator",
-      aliases: ["sims"],
-      positionals: [{ name: "args", description: "Simulator subcommand", variadic: true }],
-      run() {
-        return {
-          exitCode: 1,
-          stderr: "Simulators are not available on this server.\n",
-        };
-      },
-    });
-  }
-
-  bb.cli.register(
-    defineCli({
-      name: "xcode",
-      summary: "Track Xcode builds and tests, and drive the simulators they run on",
-      root: cli.commands.status,
-      commands: mergedCommands,
-      usageErrorExitCode: 1,
-    }),
-  );
+  bb.cli.register(buildMergedCli(cli.commands, simCli.commands));
 
   // ----------------------------------------------------------- agent tools
 

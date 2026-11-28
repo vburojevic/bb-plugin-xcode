@@ -42,19 +42,20 @@ export function describeFrame(frame: StripFrame, now: number): string {
 
 export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
   const [brokenIds, setBrokenIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [lightboxFrameId, setLightboxFrameId] = useState<string | null>(null);
   if (frames.length === 0) return null;
 
-  const activeIndex =
-    lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < frames.length
-      ? lightboxIndex
-      : null;
+  const foundIndex =
+    lightboxFrameId === null
+      ? -1
+      : frames.findIndex((frame) => frame.id === lightboxFrameId);
+  const activeIndex = foundIndex >= 0 ? foundIndex : null;
   const activeFrame = activeIndex === null ? null : (frames[activeIndex] ?? null);
 
   return (
     <div className="border-t px-2 py-2">
       <ul className="flex gap-2 overflow-x-auto pb-1" aria-label="Recent captures">
-        {frames.map((frame, index) => (
+        {frames.map((frame) => (
           <li key={frame.id} className="shrink-0">
             <Tooltip>
               <TooltipTrigger asChild>
@@ -63,7 +64,7 @@ export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
                   className="block overflow-hidden rounded-md border transition-opacity hover:opacity-80"
                   onClick={() => {
                     if (onOpen) onOpen(frame);
-                    else setLightboxIndex(index);
+                    else setLightboxFrameId(frame.id);
                   }}
                   aria-label={describeFrame(frame, now)}
                 >
@@ -107,9 +108,17 @@ export function FramesStrip({ frames, now, onOpen }: FramesStripProps) {
         previousDisabled={activeIndex === null || activeIndex <= 0}
         nextDisabled={activeIndex === null || activeIndex >= frames.length - 1}
         navigationStatus={activeIndex === null ? undefined : `${activeIndex + 1} / ${frames.length}`}
-        onPrevious={() => setLightboxIndex((i) => (i !== null && i > 0 ? i - 1 : i))}
-        onNext={() => setLightboxIndex((i) => (i !== null && i + 1 < frames.length ? i + 1 : i))}
-        onClose={() => setLightboxIndex(null)}
+        onPrevious={() => {
+          if (activeIndex !== null && activeIndex > 0) {
+            setLightboxFrameId(frames[activeIndex - 1]?.id ?? null);
+          }
+        }}
+        onNext={() => {
+          if (activeIndex !== null && activeIndex + 1 < frames.length) {
+            setLightboxFrameId(frames[activeIndex + 1]?.id ?? null);
+          }
+        }}
+        onClose={() => setLightboxFrameId(null)}
       />
     </div>
   );

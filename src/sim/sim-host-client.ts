@@ -381,6 +381,11 @@ export async function grabFrame(
     throw new SimHostError(`The simulator's stream answered ${status}.`, status);
   }
 
+  if (signal?.aborted) {
+    response.destroy();
+    throw new SimHostError("Capture aborted.", null);
+  }
+
   return new Promise<Buffer>((resolve, reject) => {
     let headerBuffer = Buffer.alloc(0);
     let expected: number | null = null;
@@ -388,15 +393,21 @@ export async function grabFrame(
     let bodyBytes = 0;
     let settled = false;
     let timer: ReturnType<typeof setTimeout>;
+    const onAbort = (): void => {
+      finish(new SimHostError("Capture aborted.", null));
+    };
 
     const finish = (result: Buffer | Error): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       response.destroy();
       if (result instanceof Error) reject(result);
       else resolve(result);
     };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     const consumeBody = (chunk: Buffer): void => {
       if (expected === null || settled) return;
@@ -448,6 +459,9 @@ export async function grabFrame(
     });
     response.on("end", () => {
       finish(new SimHostError("The simulator's stream ended before a frame arrived.", null));
+    });
+    response.on("close", () => {
+      finish(new SimHostError("The simulator's stream closed before a frame arrived.", null));
     });
   });
 }

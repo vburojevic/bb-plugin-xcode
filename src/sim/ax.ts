@@ -46,17 +46,34 @@ export interface AxSnapshot {
 export const MAX_ELEMENTS = 500;
 /** Maximum tree depth walked, protecting against cyclic or runaway hierarchies. */
 export const MAX_DEPTH = 64;
+/** Maximum total nodes visited, protecting against zero-area branching explosions. */
+export const MAX_VISITED = 5_000;
 
-function isValidFrame(frame: AxElement["frame"] | undefined): frame is AxElement["frame"] {
+function isValidFrame(frame: unknown): frame is AxElement["frame"] {
+  if (typeof frame !== "object" || frame === null) return false;
+  const candidate = frame as Partial<AxElement["frame"]>;
   return (
-    frame !== undefined &&
-    Number.isFinite(frame.x) &&
-    Number.isFinite(frame.y) &&
-    Number.isFinite(frame.width) &&
-    Number.isFinite(frame.height) &&
-    frame.width > 0 &&
-    frame.height > 0
+    typeof candidate.x === "number" &&
+    typeof candidate.y === "number" &&
+    typeof candidate.width === "number" &&
+    typeof candidate.height === "number" &&
+    Number.isFinite(candidate.x) &&
+    Number.isFinite(candidate.y) &&
+    Number.isFinite(candidate.width) &&
+    Number.isFinite(candidate.height) &&
+    candidate.width > 0 &&
+    candidate.height > 0
   );
+}
+
+function asString(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return "";
+}
+
+function asUniqueId(value: unknown, fallback: string): string {
+  return typeof value === "string" && value !== "" ? value : fallback;
 }
 
 function sameFrame(a: AxElement["frame"], b: AxElement["frame"]): boolean {
@@ -69,36 +86,61 @@ function sameFrame(a: AxElement["frame"], b: AxElement["frame"]): boolean {
 }
 
 export function flatten(raw: unknown): AxSnapshot {
-  const roots = Array.isArray(raw) ? (raw as RawAxNode[]) : [];
-  const screenFrame = isValidFrame(roots[0]?.frame)
-    ? roots[0]!.frame
+  const roots = Array.isArray(raw) ? raw : [];
+  const firstRoot =
+    typeof roots[0] === "object" && roots[0] !== null ? (roots[0] as RawAxNode) : null;
+  const screenFrame = isValidFrame(firstRoot?.frame)
+    ? firstRoot.frame
     : { x: 0, y: 0, width: 1, height: 1 };
   const elements: AxElement[] = [];
+  const seen = new WeakSet<object>();
+  let visited = 0;
 
-  const walk = (node: RawAxNode, path: string, depth: number): void => {
-    if (depth > MAX_DEPTH || elements.length >= MAX_ELEMENTS) return;
+  const walk = (rawNode: unknown, path: string, depth: number): void => {
+    if (
+      depth > MAX_DEPTH ||
+      elements.length >= MAX_ELEMENTS ||
+      visited >= MAX_VISITED ||
+      typeof rawNode !== "object" ||
+      rawNode === null
+    ) {
+      return;
+    }
+    if (seen.has(rawNode)) return;
+    seen.add(rawNode);
+    visited += 1;
+
+    const node = rawNode as RawAxNode;
     const frame = node.frame;
     // Drop zero-area/invalid nodes and containers covering the whole screen.
     if (isValidFrame(frame) && !sameFrame(frame, screenFrame)) {
       elements.push({
-        id: node.AXUniqueId ?? path,
+        id: asUniqueId(node.AXUniqueId, path),
         path,
-        label: node.AXLabel ?? "",
-        value: node.AXValue ?? "",
-        role: node.role_description ?? "",
-        type: node.type ?? "",
+        label: asString(node.AXLabel),
+        value: asString(node.AXValue),
+        role: asString(node.role_description),
+        type: asString(node.type),
         enabled: node.enabled !== false,
         frame,
       });
     }
     const children = Array.isArray(node.children) ? node.children : [];
-    for (let i = 0; i < children.length && elements.length < MAX_ELEMENTS; i += 1) {
-      walk(children[i]!, `${path}.${i}`, depth + 1);
+    for (
+      let i = 0;
+      i < children.length && elements.length < MAX_ELEMENTS && visited < MAX_VISITED;
+      i += 1
+    ) {
+      walk(children[i], `${path}.${i}`, depth + 1);
     }
   };
 
-  for (let i = 0; i < roots.length && elements.length < MAX_ELEMENTS; i += 1) {
-    walk(roots[i]!, String(i), 0);
+  for (
+    let i = 0;
+    i < roots.length && elements.length < MAX_ELEMENTS && visited < MAX_VISITED;
+    i += 1
+  ) {
+    walk(roots[i], String(i), 0);
   }
 
   return { screen: { width: screenFrame.width, height: screenFrame.height }, elements };

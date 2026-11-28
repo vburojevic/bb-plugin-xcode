@@ -75,11 +75,11 @@ export function useXcodeThreadRowMetadata({
 
   const load = useCallback(() => {
     const threadIds = idsRef.current;
+    const seq = ++seqRef.current;
     if (threadIds.length === 0) {
       setStatuses({});
       return;
     }
-    const seq = ++seqRef.current;
     void rpc
       .call("threadStatuses", { threadIds })
       .then((result) => {
