@@ -38,7 +38,7 @@ describe("simulator_stills calling scope", () => {
     const result = await f.tool.execute({ device: "iPhone" }, caller);
     expect(result.isError).not.toBe(true);
     expect(f.scopeForThread).toHaveBeenCalledExactlyOnceWith(caller.threadId);
-    expect(f.run).toHaveBeenCalledExactlyOnceWith(scope, "iPhone");
+    expect(f.run).toHaveBeenCalledExactlyOnceWith(scope, "iPhone", caller.signal);
   });
 
   it.each([undefined, {}, { threadId: "", projectId: caller.projectId },

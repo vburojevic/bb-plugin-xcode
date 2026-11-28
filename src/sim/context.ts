@@ -137,7 +137,7 @@ export interface Ctx {
      * told the user nothing. Every other caller enqueues and watches the panel,
      * which is the surface that explains the wait.
      */
-    run(scope: ThreadScope, device: string | null): Promise<StillsSummary | null>;
+    run(scope: ThreadScope, device: string | null, signal?: AbortSignal): Promise<StillsSummary | null>;
   };
   /** Resolve a real thread, then ask through host-owned UI. */
   confirmAction(

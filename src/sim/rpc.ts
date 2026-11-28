@@ -9,7 +9,7 @@
  */
 import type { Ctx } from "./context.js";
 import type { LiveState } from "./live.js";
-import { DRIVABLE_PLATFORMS, pickDefaultDevice, SimctlError, type SimDevice } from "./devices.js";
+import { DRIVABLE_PLATFORMS, findDeviceByNameOrUdid, pickDefaultDevice, SimctlError, type SimDevice } from "./devices.js";
 import { pickSimulator, udidFromDestination, type RunDestination } from "./pick.js";
 
 /**
@@ -535,16 +535,44 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
  * Shared by the RPC handler, the agent tool and `bb xcode sim shot`, so a frame taken
  * three ways is one frame taken one way.
  */
+export interface CaptureNowOptions {
+  threadId?: string | null;
+  udid?: string | null;
+  signal?: AbortSignal;
+}
+
 export async function captureNow(
   ctx: Ctx,
   label: string | null,
   settleMs?: number,
+  options?: CaptureNowOptions,
 ): Promise<Awaited<ReturnType<typeof capture>>> {
-  const device = ctx.live.currentDevice();
+  const current = ctx.live.currentDevice();
+  const wanted = options?.udid?.trim() ?? "";
+  let device = current;
+  let screen = ctx.live.state().screen;
+
+  if (wanted !== "") {
+    if (current !== null && current.udid.toLowerCase() === wanted.toLowerCase()) {
+      device = current;
+    } else {
+      const devices = await ctx.driver.list(options?.signal);
+      const matched = findDeviceByNameOrUdid(devices, wanted);
+      if (matched === null) {
+        throw new Error(`No simulator matched "${wanted}".`);
+      }
+      if (matched.state !== "Booted") {
+        throw new Error(`${matched.name} is not booted.`);
+      }
+      device = { udid: matched.udid, name: matched.name, osVersion: matched.osVersion };
+      screen = null;
+    }
+  }
+
   if (device === null) throw new Error("No simulator is running.");
   const address = ctx.live.address();
   if (address === null) throw new Error("The capture host is not running.");
-  const scope = await ctx.scopeForThread(null);
+  const scope = await ctx.scopeForThread(options?.threadId ?? null);
   if (scope === null) {
     throw new Error("Xcode Simulators could not work out which project this is.");
   }
@@ -558,9 +586,10 @@ export async function captureNow(
     projectId: scope.projectId,
     commitSha: head.commitSha,
     branch: head.branch,
-    screen: ctx.live.state().screen,
+    screen,
     label,
     settleMs,
+    signal: options?.signal,
     now: Date.now,
   });
 }

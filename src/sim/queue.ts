@@ -29,6 +29,8 @@ export interface QueuedJob<T> {
 interface Entry<T> {
   key: JobKey;
   run: (signal: AbortSignal) => Promise<T>;
+  controller: AbortController;
+  callers: number;
   promise: Promise<T>;
   resolve: (value: T) => void;
   reject: (error: unknown) => void;
@@ -48,15 +50,56 @@ export class DeviceQueue {
    * caller should get the first one's answer rather than a second twelve-minute
    * wait for an identical result.
    */
-  enqueue<T>(job: QueuedJob<T>): { promise: Promise<T>; joined: boolean; queued: number } {
+  enqueue<T>(
+    job: QueuedJob<T>,
+    callerSignal?: AbortSignal,
+  ): { promise: Promise<T>; joined: boolean; queued: number } {
+    if (callerSignal?.aborted) {
+      return {
+        promise: Promise.reject(new Error("Render cancelled.")),
+        joined: false,
+        queued: 0,
+      };
+    }
+
+    const attachCaller = (entry: Entry<T>): Promise<T> => {
+      entry.callers += 1;
+      if (callerSignal === undefined) return entry.promise;
+      return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const onAbort = (): void => {
+          if (settled) return;
+          settled = true;
+          entry.callers = Math.max(0, entry.callers - 1);
+          if (entry.callers === 0) this.cancelEntry(entry as Entry<unknown>);
+          reject(new Error("Render cancelled."));
+        };
+        callerSignal.addEventListener("abort", onAbort, { once: true });
+        entry.promise.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            callerSignal.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (error) => {
+            if (settled) return;
+            settled = true;
+            callerSignal.removeEventListener("abort", onAbort);
+            reject(error);
+          },
+        );
+      });
+    };
+
     const current = this.running.get(job.key.udid) as Entry<T> | undefined;
     if (current !== undefined && sameWork(current.key, job.key)) {
-      return { promise: current.promise, joined: true, queued: 0 };
+      return { promise: attachCaller(current), joined: true, queued: 0 };
     }
     const pending = (this.waiting.get(job.key.udid) ?? []) as Array<Entry<T>>;
     const alreadyQueued = pending.find((entry) => sameWork(entry.key, job.key));
     if (alreadyQueued !== undefined) {
-      return { promise: alreadyQueued.promise, joined: true, queued: pending.length };
+      return { promise: attachCaller(alreadyQueued), joined: true, queued: pending.length };
     }
 
     let resolve!: (value: T) => void;
@@ -65,21 +108,47 @@ export class DeviceQueue {
       resolve = resolveFn;
       reject = rejectFn;
     });
-    const entry: Entry<T> = { key: job.key, run: job.run, promise, resolve, reject };
+    const entry: Entry<T> = {
+      key: job.key,
+      run: job.run,
+      controller: new AbortController(),
+      callers: 0,
+      promise,
+      resolve,
+      reject,
+    };
+    const callerPromise = attachCaller(entry);
 
     if (current === undefined) {
       this.start(entry as Entry<unknown>);
-      return { promise, joined: false, queued: 0 };
+      return { promise: callerPromise, joined: false, queued: 0 };
     }
     pending.push(entry);
     this.waiting.set(job.key.udid, pending as Array<Entry<unknown>>);
-    return { promise, joined: false, queued: pending.length };
+    return { promise: callerPromise, joined: false, queued: pending.length };
+  }
+
+  private cancelEntry(entry: Entry<unknown>): void {
+    const queue = this.waiting.get(entry.key.udid);
+    if (queue !== undefined) {
+      const idx = queue.indexOf(entry);
+      if (idx !== -1) {
+        queue.splice(idx, 1);
+        if (queue.length === 0) this.waiting.delete(entry.key.udid);
+        entry.reject(new Error("Render cancelled."));
+        return;
+      }
+    }
+    if (this.running.get(entry.key.udid) === entry) {
+      entry.controller.abort();
+    }
   }
 
   private start(entry: Entry<unknown>): void {
     this.running.set(entry.key.udid, entry);
+    const signal = AbortSignal.any([this.controller.signal, entry.controller.signal]);
     entry
-      .run(this.controller.signal)
+      .run(signal)
       .then(entry.resolve, entry.reject)
       .finally(() => {
         this.running.delete(entry.key.udid);

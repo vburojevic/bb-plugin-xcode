@@ -261,7 +261,7 @@ describe("the CLI", () => {
 
     const unknown = await harness.runCli(["frobnicate"]);
     expect(unknown.exitCode).toBe(2);
-    expect(unknown.stderr).toContain('Unknown command "frobnicate"');
+    expect(unknown.stderr).toMatch(/unknown command ['"]frobnicate['"]/i);
   });
 
   it("reports a simctl failure rather than an empty device list", async () => {

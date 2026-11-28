@@ -16,7 +16,13 @@
  * **Remote viewing stays in bb.** The CLI never opens, shares, or returns a
  * simulator network endpoint. The main bb panel owns that surface.
  */
-import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
+import {
+  cliCommand,
+  defineCli,
+  PLUGIN_CLI_OUTPUT_MAX_BYTES,
+  type PluginCliCommand,
+  type PluginCliContext,
+} from "@get-bb/plugin-sdk";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { assertConfinedFsPath } from "../build-security.js";
@@ -222,60 +228,232 @@ async function scopedLook(ctx: Ctx, lookId: string): Promise<ReturnType<typeof g
 const NO_INVOCATION_SCOPE =
   "Run this command from the bb thread checkout whose simulator data you want to access.\n";
 
-export function makeCli(base: Ctx) {
-  return async function run(argv: string[], cliCtx: CliContext): Promise<CliResult> {
+export function makeCliCommands(base: Ctx): Record<string, PluginCliCommand> {
+  const gated = (
+    name: string,
+    handler: (ctx: Ctx, cliCtx: CliContext) => Promise<CliResult> | CliResult,
+    cliCtx: CliContext,
+  ): Promise<CliResult> | CliResult => {
     const ctx = forInvocation(base, cliCtx);
-    const command = argv[0] ?? "";
-    if (!ctx.settings().allowAgentCapture && AGENT_CAPTURE_COMMANDS.has(command)) {
+    if (!ctx.settings().allowAgentCapture && AGENT_CAPTURE_COMMANDS.has(name)) {
       return {
         exitCode: 1,
         stderr:
           "Simulator agent access is disabled in Xcode plugin settings (allowAgentCapture). Use the human-owned panel instead.\n",
       };
     }
-    switch (command) {
-      case "doctor":
-        return doctor(ctx, argv);
-      case "status":
-        return status(ctx, argv);
-      case "devices":
-        return devices(ctx, argv);
-      case "live":
-        return live(ctx, argv);
-      case "shot":
-        return shot(ctx, argv, cliCtx);
-      case "drive":
-        return drive(ctx, argv, cliCtx);
-      case "stills":
-        return stills(ctx, argv, cliCtx);
-      case "onboard":
-        return onboard(ctx, argv, cliCtx);
-      case "look":
-        return look(ctx, argv);
-      case "history":
-        return history(ctx, argv);
-      case "baseline":
-        return baseline(ctx, argv, cliCtx);
-      case "purge":
-        return purge(ctx, argv, cliCtx);
-      case "demos":
-        return {
-          exitCode: 0,
-          stdout: `${DEMO_BANNER_STATES.join("\n")}\n\nbb xcode sim demo-banner <state>\n`,
-        };
-      case "demo-banner":
-        return demoBannerCommand(ctx, argv);
-      case "card":
-        return card(ctx, argv);
-      case "diff":
-        return diffRuns(ctx, argv);
-      case "":
-      case "--help":
-      case "-h":
+    return handler(ctx, cliCtx);
+  };
+
+  return {
+    doctor: cliCommand({
+      summary: "Every prerequisite, its state, and the fix",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      run({ options }, cliCtx) {
+        return gated("doctor", (ctx) => doctor(ctx, options.json ? ["doctor", "--json"] : ["doctor"]), cliCtx);
+      },
+    }),
+    status: cliCommand({
+      summary: "Live device and current state",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      run({ options }, cliCtx) {
+        return gated("status", (ctx) => status(ctx, options.json ? ["status", "--json"] : ["status"]), cliCtx);
+      },
+    }),
+    devices: cliCommand({
+      summary: "Simulators, marking booted and which is live",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      run({ options }, cliCtx) {
+        return gated("devices", (ctx) => devices(ctx, options.json ? ["devices", "--json"] : ["devices"]), cliCtx);
+      },
+    }),
+    live: cliCommand({
+      summary: "Start or stop the live surface",
+      options: { stop: { type: "boolean", description: "Stop watching the live simulator." } },
+      positionals: [{ name: "device", description: "Simulator name or UDID" }],
+      run({ options, positionals: pos }, cliCtx) {
+        const argv = [
+          "live",
+          ...(pos.device ? [pos.device] : []),
+          ...(options.stop ? ["--stop"] : []),
+        ];
+        return gated("live", (ctx) => live(ctx, argv), cliCtx);
+      },
+    }),
+    shot: cliCommand({
+      summary: "Capture one frame",
+      options: {
+        out: { type: "string", description: "Checkout-relative output path for the JPEG." },
+        label: { type: "string", description: "Short name for the captured frame." },
+        json: { type: "boolean", description: "Output JSON." },
+      },
+      run({ options }, cliCtx) {
+        const argv = [
+          "shot",
+          ...(options.out !== undefined ? ["--out", options.out] : []),
+          ...(options.label !== undefined ? ["--label", options.label] : []),
+          ...(options.json ? ["--json"] : []),
+        ];
+        return gated("shot", (ctx, c) => shot(ctx, argv, c), cliCtx);
+      },
+    }),
+    drive: cliCommand({
+      summary: "Run a short sequence of gestures",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [{ name: "script", description: "Semicolon-separated drive script", variadic: true }],
+      run({ options, positionals: pos }, cliCtx) {
+        const argv = ["drive", ...pos.script, ...(options.json ? ["--json"] : [])];
+        return gated("drive", (ctx, c) => drive(ctx, argv, c), cliCtx);
+      },
+    }),
+    stills: cliCommand({
+      summary: "Render every SwiftUI preview and diff it against the last run",
+      options: { device: { type: "string", description: "Simulator name or UDID." } },
+      run({ options }, cliCtx) {
+        const argv = ["stills", ...(options.device !== undefined ? ["--device", options.device] : [])];
+        return gated("stills", (ctx, c) => stills(ctx, argv, c), cliCtx);
+      },
+    }),
+    onboard: cliCommand({
+      summary: "Show the exact changes Stills needs without writing unless --apply is set",
+      options: {
+        apply: { type: "boolean", description: "Write create-only onboarding files after confirmation." },
+        project: { type: "string", description: "Checkout-relative Xcode project path." },
+        json: { type: "boolean", description: "Output JSON." },
+      },
+      run({ options }, cliCtx) {
+        const argv = [
+          "onboard",
+          ...(options.apply ? ["--apply"] : []),
+          ...(options.project !== undefined ? ["--project", options.project] : []),
+          ...(options.json ? ["--json"] : []),
+        ];
+        return gated("onboard", (ctx, c) => onboard(ctx, argv, c), cliCtx);
+      },
+    }),
+    look: cliCommand({
+      summary: "One run's verdict",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [{ name: "lookId", description: "Run id to inspect" }],
+      run({ options, positionals: pos }, cliCtx) {
+        const argv = [
+          "look",
+          ...(pos.lookId !== undefined ? [pos.lookId] : []),
+          ...(options.json ? ["--json"] : []),
+        ];
+        return gated("look", (ctx) => look(ctx, argv), cliCtx);
+      },
+    }),
+    history: cliCommand({
+      summary: "One preview's frames over time, with commits",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [{ name: "identity", description: "Preview identity" }],
+      run({ options, positionals: pos }, cliCtx) {
+        const argv = [
+          "history",
+          ...(pos.identity !== undefined ? [pos.identity] : []),
+          ...(options.json ? ["--json"] : []),
+        ];
+        return gated("history", (ctx) => history(ctx, argv), cliCtx);
+      },
+    }),
+    baseline: cliCommand({
+      summary: "Show, set or clear the baseline",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [
+        { name: "action", description: "show, set, or clear" },
+        { name: "lookId", description: "Run id when action is set" },
+      ],
+      run({ options, positionals: pos }, cliCtx) {
+        const argv = [
+          "baseline",
+          ...(pos.action !== undefined ? [pos.action] : []),
+          ...(pos.lookId !== undefined ? [pos.lookId] : []),
+          ...(options.json ? ["--json"] : []),
+        ];
+        return gated("baseline", (ctx, c) => baseline(ctx, argv, c), cliCtx);
+      },
+    }),
+    purge: cliCommand({
+      summary: "Report and then remove every frame this plugin has stored",
+      options: {
+        "dry-run": { type: "boolean", description: "Report stored usage without removing anything." },
+        json: { type: "boolean", description: "Output JSON." },
+      },
+      run({ options }, cliCtx) {
+        const argv = [
+          "purge",
+          ...(options["dry-run"] ? ["--dry-run"] : []),
+          ...(options.json ? ["--json"] : []),
+        ];
+        return gated("purge", (ctx, c) => purge(ctx, argv, c), cliCtx);
+      },
+    }),
+    demos: cliCommand({
+      summary: "List the demo states this plugin can render with no hardware",
+      run(_input, cliCtx) {
+        return gated(
+          "demos",
+          () => ({
+            exitCode: 0,
+            stdout: `${DEMO_BANNER_STATES.join("\n")}\n\nbb xcode sim demo-banner <state>\n`,
+          }),
+          cliCtx,
+        );
+      },
+    }),
+    "demo-banner": cliCommand({
+      summary: "Render one demo banner in this thread's composer for five minutes",
+      positionals: [{ name: "state", description: "Demo banner state name or off" }],
+      run({ positionals: pos }, cliCtx) {
+        const argv = ["demo-banner", ...(pos.state !== undefined ? [pos.state] : [])];
+        return gated("demo-banner", (ctx) => demoBannerCommand(ctx, argv), cliCtx);
+      },
+    }),
+    card: cliCommand({
+      summary: "Print the canonical directive for a run",
+      positionals: [{ name: "lookId", description: "Run id" }],
+      run({ positionals: pos }, cliCtx) {
+        const argv = ["card", ...(pos.lookId !== undefined ? [pos.lookId] : [])];
+        return gated("card", (ctx) => card(ctx, argv), cliCtx);
+      },
+    }),
+    diff: cliCommand({
+      summary: "Compare two runs",
+      options: { json: { type: "boolean", description: "Output JSON." } },
+      positionals: [
+        { name: "lookA", description: "Base run id" },
+        { name: "lookB", description: "Head run id" },
+      ],
+      run({ options, positionals: pos }, cliCtx) {
+        const argv = [
+          "diff",
+          ...(pos.lookA !== undefined ? [pos.lookA] : []),
+          ...(pos.lookB !== undefined ? [pos.lookB] : []),
+          ...(options.json ? ["--json"] : []),
+        ];
+        return gated("diff", (ctx) => diffRuns(ctx, argv), cliCtx);
+      },
+    }),
+  };
+}
+
+export function makeCli(base: Ctx) {
+  const commands = makeCliCommands(base);
+  const defined = defineCli({
+    name: "sim",
+    summary: "Look at, and touch, an iOS simulator.",
+    root: cliCommand({
+      summary: "Show simulator command usage",
+      run() {
         return { exitCode: 0, stdout: usage() };
-      default:
-        return { exitCode: 2, stderr: `Unknown command "${command}".\n\n${usage()}` };
-    }
+      },
+    }),
+    commands,
+    usageErrorExitCode: 2,
+  });
+  return async function run(argv: string[], cliCtx: CliContext): Promise<CliResult> {
+    return defined.run(argv, cliCtx as PluginCliContext);
   };
 }
 

@@ -15,7 +15,7 @@
  * bb server down. Every `bb.*` call that can outlive this load goes through
  * `safely`, and every fire-and-forget through `detach`.
  */
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginCliCommand } from "@get-bb/plugin-sdk";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -31,7 +31,7 @@ import { FRAME_ID_PATTERN, LOOK_ID_PATTERN } from "./model.js";
 import { DeviceDriver } from "./devices.js";
 import { LiveService } from "./live.js";
 import { makeRpcHandlers } from "./rpc.js";
-import { makeCli } from "./cli.js";
+import { makeCli, makeCliCommands } from "./cli.js";
 import { normalizeSettings, type RawSettings, type Settings } from "./settings.js";
 import { defaultDeps, platformProbe, runPreflight, type Preflight } from "./preflight.js";
 import { resolveSimHostPath } from "./sim-host-sup.js";
@@ -104,7 +104,7 @@ export interface SimulatorHost {
     onChange(handler: (next: RawSettings) => void): void;
   };
   /** Mounts the simulator verbs under `bb xcode sim <verb>`. */
-  mountCli(run: SimulatorCliRun): void;
+  mountCli(run: SimulatorCliRun, commands?: Record<string, PluginCliCommand>): void;
   /**
    * Adds this half's paragraph to the plugin's single instruction block.
    *
@@ -410,6 +410,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   const startStills = async (
     scope: ThreadScope,
     deviceQuery: string | null,
+    callerSignal?: AbortSignal,
   ): Promise<{ handle: { lookId: string | null; queued: number }; promise: Promise<string> }> => {
       // Stills builds on the server's own filesystem; Live does not care.
       if (scope.checkoutElsewhere !== null) throw new Error(scope.checkoutElsewhere);
@@ -482,35 +483,38 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
         arch: process.arch,
       });
 
-      const enqueued = queue.enqueue({
-        key: { udid: device.udid, scopeKey: scope.scope.scopeKey, deviceKey: key },
-        run: (signal) =>
-          runAndCompare(
-            ctx,
-            {
-              scopeKey: scope.scope.scopeKey,
-              projectId: scope.projectId,
-              checkoutPath: scope.scope.checkoutPath,
-              device: { udid: device.udid, name: device.name, osVersion: device.osVersion },
-              scale,
-              commitSha: head.commitSha,
-              branch: head.branch,
-              target: {
-                projectRelPath: project.relPath,
-                shape: project.shape,
-                scheme,
-                // Composed from the device inside the run.
-                destination: "",
-                derivedDataPath: derived,
-                resultBundlePath: join(derived, "results"),
+      const enqueued = queue.enqueue(
+        {
+          key: { udid: device.udid, scopeKey: scope.scope.scopeKey, deviceKey: key },
+          run: (signal) =>
+            runAndCompare(
+              ctx,
+              {
+                scopeKey: scope.scope.scopeKey,
+                projectId: scope.projectId,
+                checkoutPath: scope.scope.checkoutPath,
+                device: { udid: device.udid, name: device.name, osVersion: device.osVersion },
+                scale,
+                commitSha: head.commitSha,
+                branch: head.branch,
+                target: {
+                  projectRelPath: project.relPath,
+                  shape: project.shape,
+                  scheme,
+                  // Composed from the device inside the run.
+                  destination: "",
+                  derivedDataPath: derived,
+                  resultBundlePath: join(derived, "results"),
+                },
+                testTargetName: project.snapshotTestTarget,
+                odiffPath: probes.odiffPath,
+                globalThreshold: settings.diffThreshold,
               },
-              testTargetName: project.snapshotTestTarget,
-              odiffPath: probes.odiffPath,
-              globalThreshold: settings.diffThreshold,
-            },
-            signal,
-          ),
-      });
+              signal,
+            ),
+        },
+        callerSignal,
+      );
 
       detach(
         () =>
@@ -742,8 +746,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       async enqueue(scope, deviceQuery) {
         return (await startStills(scope, deviceQuery)).handle;
       },
-      async run(scope, deviceQuery) {
-        const started = await startStills(scope, deviceQuery);
+      async run(scope, deviceQuery, signal) {
+        const started = await startStills(scope, deviceQuery, signal);
         const lookId = await started.promise;
         const look = getLook(db, lookId);
         return look === null ? null : summarizeLook(ctx, look);
@@ -1038,7 +1042,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   // `bb.cli.register` is one-per-plugin, so these are handed to the host and
   // dispatched as `bb xcode sim <verb>` rather than registered here.
-  host.mountCli(makeCli(ctx));
+  host.mountCli(makeCli(ctx), makeCliCommands(ctx));
 
   // ---------------------------------------------------------------------------
   // Teardown

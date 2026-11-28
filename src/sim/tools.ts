@@ -58,21 +58,13 @@ export interface ToolResult {
 export const MAX_AGENT_IMAGE_FILE_BYTES = Math.floor(AGENT_IMAGE_BUDGET_BYTES * 3 / 4);
 
 export const captureParameters = z.object({
-  udid: z.string().optional().describe("Which simulator, if more than one is running."),
-  label: z.string().max(120).optional().describe("A short name for this frame, e.g. 'recipe list empty'."),
-  settleMs: z
-    .number()
-    .int()
-    .min(0)
-    .max(5000)
-    .optional()
-    .describe("Wait this long before capturing, so an animation can finish."),
+  udid: z.string().optional(),
+  label: z.string().max(120).optional(),
+  settleMs: z.number().int().min(0).max(5000).optional(),
 });
 
-export const CAPTURE_INSTRUCTIONS = [
-  "Call this instead of describing the screen in prose. Never claim a screen 'looks correct' without a frame.",
-  "The simulator is shared: if a call reports another thread is driving it, wait rather than retrying.",
-].join(" ");
+export const CAPTURE_INSTRUCTIONS =
+  "Optional args: udid picks a specific booted simulator when more than one is running; label names the frame (e.g. 'recipe list empty'); settleMs waits 0 to 5000 ms before capturing so an animation can finish.";
 
 export interface CaptureToolDeps {
   capture: typeof captureNow;
@@ -146,7 +138,7 @@ export function makeCaptureTool(
   return {
     name: "simulator_capture",
     description:
-      "Take a screenshot of the running iOS simulator and look at it. Returns the frame as an image plus a line naming the app that was on screen.",
+      "Take a screenshot of a running iOS simulator and name the foreground app.",
     instructions: CAPTURE_INSTRUCTIONS,
     presentation: {
       label: {
@@ -157,7 +149,7 @@ export function makeCaptureTool(
     parameters: captureParameters,
     async execute(
       args: z.infer<typeof captureParameters>,
-      context: { threadId: string },
+      context: { threadId: string; signal?: AbortSignal },
     ): Promise<ToolResult> {
       if (!ctx.settings().allowAgentCapture) {
         return textError("Simulator agent access is disabled in Xcode plugin settings.");
@@ -166,7 +158,11 @@ export function makeCaptureTool(
       if (!lease.ok) return textError(lease.reason);
 
       try {
-        const result = await deps.capture(ctx, args.label ?? null, args.settleMs);
+        const result = await deps.capture(ctx, args.label ?? null, args.settleMs, {
+          threadId: context.threadId,
+          ...(args.udid !== undefined ? { udid: args.udid } : {}),
+          ...(context.signal !== undefined ? { signal: context.signal } : {}),
+        });
         const image = await deps.encode(ctx, result.frameId);
         const hostStatus = await currentHostStreamStatus(ctx, deps.status ?? host.streamStatus);
         // The text stands alone. If the image had to be dropped, the caller
@@ -206,7 +202,7 @@ export function makeStreamStatusTool(
   return {
     name: "simulator_stream_status",
     description:
-      "Inspect current iOS simulator stream transport and decode health, including every active viewer.",
+      "Inspect iOS simulator stream transport and decode health.",
     instructions:
       "Treat sourceFps as approximate because v1 AVCC supplies synthetic cadence. Use excessLatencyMs only as approximate queue/decode/presentation backlog above this viewer's best observed clock offset; it is never absolute end-to-end latency.",
     presentation: {
@@ -248,21 +244,18 @@ export function textError(message: string): ToolResult {
  */
 export const GLOBAL_INSTRUCTIONS = [
   "When you have changed SwiftUI and want to show the result, call simulator_capture or simulator_drive instead of describing the screen in prose; never claim a screen \"looks correct\" without a frame.",
-  "Preview renders report themselves in the panel and in the prompt stack above the composer, so never paste a list of changed previews into chat — the user is already looking at it.",
+  "Preview renders report themselves in the panel and in the prompt stack above the composer, so never paste a list of changed previews into chat; the user is already looking at it.",
   "The simulator is shared: if a call reports another thread is driving it, wait rather than retrying.",
   "The simulator capture port is loopback-only. Never share or tunnel it; remote viewing belongs inside the main bb panel.",
 ].join(" ");
 
 export const driveParameters = z.object({
-  steps: z
-    .array(stepSchema)
-    .min(1)
-    .max(MAX_STEPS)
-    .describe(
-      "Up to 24 steps, run in order. Coordinates are fractions of the screen from 0 to 1; a step may instead name an on-screen element.",
-    ),
-  label: z.string().max(120).optional().describe("A short name for the frame this ends on."),
+  steps: z.array(stepSchema).min(1).max(MAX_STEPS),
+  label: z.string().max(120).optional(),
 });
+
+export const DRIVE_INSTRUCTIONS =
+  "Use this to demonstrate a flow rather than to assert one. Up to 24 steps run in order; coordinates are screen fractions from 0 to 1, and preferring an on-screen element label or accessibility identifier beats guessing coordinates. Optional label names the final frame.";
 
 /**
  * Resolve element labels against the device's accessibility tree.
@@ -272,15 +265,20 @@ export const driveParameters = z.object({
  * when it does, the second lookup would be against a screen the first step
  * already left. Steps that move the screen invalidate it explicitly.
  */
-export function makeResolver(ctx: Ctx, udid: string): ResolvePoint & { invalidate(): void } {
+export function makeResolver(
+  ctx: Ctx,
+  udid: string,
+  signal?: AbortSignal,
+): ResolvePoint & { invalidate(): void } {
   let snapshot: ReturnType<typeof flatten> | null = null;
   const resolve = (async (point) => {
     if ("x" in point) return { x: point.x, y: point.y };
+    if (signal?.aborted) throw new Error("Drive aborted.");
     const address = ctx.live.address();
     if (address === null) throw new Error("The capture host is not running.");
     if (snapshot === null) {
       try {
-        snapshot = flatten(await host.accessibility(address, udid));
+        snapshot = flatten(await host.accessibility(address, udid, signal));
       } catch (error) {
         throw new Error(
           `Could not read the screen's accessibility tree, so "${point.element.label}" cannot be found: ${
@@ -308,11 +306,8 @@ export function makeDriveTool(ctx: Ctx) {
   return {
     name: "simulator_drive",
     description:
-      "Run a short sequence of gestures on the running iOS simulator and look at the result. Returns a per-step log plus the final frame as an image.",
-    instructions: [
-      "Use this to demonstrate a flow rather than to assert one. Prefer naming an on-screen element over guessing coordinates.",
-      "The simulator is shared: if a call reports another thread is driving it, wait rather than retrying.",
-    ].join(" "),
+      "Run gestures on the running iOS simulator and return a step log plus final screenshot.",
+    instructions: DRIVE_INSTRUCTIONS,
     presentation: {
       label: {
         pending: "Driving the simulator",
@@ -322,22 +317,34 @@ export function makeDriveTool(ctx: Ctx) {
     parameters: driveParameters,
     async execute(
       args: z.infer<typeof driveParameters>,
-      context: { threadId: string },
+      context: { threadId: string; signal?: AbortSignal },
     ): Promise<ToolResult> {
       if (!ctx.settings().allowAgentCapture) {
         return textError("Simulator agent access is disabled in Xcode plugin settings.");
       }
+      if (context.signal?.aborted) return textError("Drive aborted.");
       const device = ctx.live.currentDevice();
       if (device === null) return textError("No simulator is running.");
 
       const lease = ctx.leases.acquire(context.threadId);
       if (!lease.ok) return textError(lease.reason);
 
-      const resolver = makeResolver(ctx, device.udid);
+      const resolver = makeResolver(ctx, device.udid, context.signal);
       const log: string[] = [];
       try {
         const socket = ctx.live.requireSocket();
         for (const [index, step] of args.steps.entries()) {
+          if (context.signal?.aborted) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Aborted before step ${index + 1} of ${args.steps.length}.${log.length > 0 ? `\n${log.join("\n")}` : ""}`,
+                },
+              ],
+              isError: true,
+            };
+          }
           try {
             const result = await executeStep(socket, step, resolver, {
               pasteText: (text) => ctx.live.pasteText(text),
@@ -358,7 +365,11 @@ export function makeDriveTool(ctx: Ctx) {
           if (movesTheScreen(step.kind)) resolver.invalidate();
         }
 
-        const result = await captureNow(ctx, args.label ?? null);
+        if (context.signal?.aborted) return textError("Drive aborted.");
+        const result = await captureNow(ctx, args.label ?? null, undefined, {
+          threadId: context.threadId,
+          signal: context.signal,
+        });
         const image = await encodeForModel(ctx, result.frameId);
         const text = [log.join("\n"), "", result.summary].join("\n");
         const content: ToolContent[] = [{ type: "text", text }];
@@ -376,12 +387,12 @@ export function makeDriveTool(ctx: Ctx) {
 }
 
 export const stillsParameters = z.object({
-  scope: z
-    .enum(["changed", "all"])
-    .optional()
-    .describe("changed returns only what moved; all returns every preview. Defaults to changed."),
-  device: z.string().optional().describe("Which simulator to render on."),
+  scope: z.enum(["changed", "all"]).optional(),
+  device: z.string().optional(),
 });
+
+export const STILLS_INSTRUCTIONS =
+  "Optional args: scope is 'changed' (default, returns only previews that moved) or 'all' (returns every preview); device selects which simulator to render on.";
 
 /** How many changed frames a tool reply carries before the text has to do the rest. */
 export const MAX_TOOL_FRAMES = 4;
@@ -390,9 +401,8 @@ export function makeStillsTool(ctx: Ctx) {
   return {
     name: "simulator_stills",
     description:
-      "Render every SwiftUI preview in this project and report what changed since the last run. Blocking and bounded.",
-    instructions:
-      "Preview renders report themselves in the panel and in the prompt stack above the composer, so never paste a list of changed previews into chat — the user is already looking at it.",
+      "Render SwiftUI previews in this project and report what changed since the last run.",
+    instructions: STILLS_INSTRUCTIONS,
     presentation: {
       label: {
         pending: "Rendering previews",
@@ -410,13 +420,14 @@ export function makeStillsTool(ctx: Ctx) {
       if (!toolCtx?.threadId?.trim() || !toolCtx.projectId?.trim()) {
         return textError("Xcode Simulators requires a calling thread and project to render previews.");
       }
+      if (toolCtx.signal?.aborted) return textError("Preview render aborted.");
       let summary;
       try {
         const scope = await ctx.scopeForThread(toolCtx.threadId);
         if (scope === null || scope.projectId !== toolCtx.projectId) {
           return textError("Xcode Simulators could not work out which project this is.");
         }
-        summary = await ctx.stills.run(scope, args.device ?? null);
+        summary = await ctx.stills.run(scope, args.device ?? null, toolCtx.signal);
       } catch (error) {
         // On an un-onboarded project this is a tool **error** whose message is
         // the onboarding text, so the model can offer to run `bb xcode sim onboard`
@@ -460,7 +471,10 @@ export function makeStillsTool(ctx: Ctx) {
       // The text goes first and stands alone: a provider may reject image
       // content entirely, and load-bearing information must never live only in
       // a picture.
-      if (omitted > 0) lines.push(`(${omitted} more changed; open the panel)`);
+      if (omitted > 0) {
+        const noun = args.scope === "all" ? "previews" : "changed";
+        lines.push(`(${omitted} more ${noun}; open the panel)`);
+      }
       content.push({ type: "text", text: lines.join("\n") });
       for (const image of included) {
         content.push({ type: "image", data: image.data, mimeType: image.mimeType });
