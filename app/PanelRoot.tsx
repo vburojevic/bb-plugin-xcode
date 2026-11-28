@@ -8,6 +8,7 @@
  * run drill-in, `SimulatorsPanel` still owns live/stills/doctor. This file is
  * only the seam: one header, one route split, no duplicated state.
  */
+import { toast } from "sonner";
 import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconName } from "@/components/ui/icon";
@@ -70,6 +71,18 @@ function HeaderDevicePicker({ compact }: { compact: boolean }) {
       devices={live.devices}
       liveUdid={live.state?.device?.udid ?? null}
       onPick={(udid) => void live.start(udid)}
+      onRemoteCapture={(hostId, udid) =>
+        void live
+          .remoteCapture(hostId, udid)
+          .then((res) => toast.success(res.summary))
+          .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)))
+      }
+      onRemoteBoot={(hostId, udid) =>
+        void live
+          .remoteBoot(hostId, udid)
+          .then((res) => (res.ok ? toast.success(res.message) : toast.error(res.message)))
+          .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)))
+      }
       label={compact ? null : (live.state?.device?.name ?? "Choose a simulator")}
     />
   );

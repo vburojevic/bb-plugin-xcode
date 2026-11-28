@@ -82,7 +82,46 @@ export async function capture(input: CaptureInput): Promise<CaptureResult> {
     host.snapshotJpeg(input.address, input.device.udid, 10_000, input.signal),
   ]);
 
-  const size = dimensions(bytes);
+  return persistCapturedFrame({
+    db: input.db,
+    store: input.store,
+    bytes,
+    device: input.device,
+    scopeKey: input.scopeKey,
+    projectId: input.projectId,
+    commitSha: input.commitSha,
+    branch: input.branch,
+    screen: input.screen,
+    label: input.label,
+    foregroundBundleId: foreground.bundleId,
+    now: input.now,
+  });
+}
+
+export interface PersistCapturedFrameInput {
+  db: Db;
+  store: FrameStore;
+  bytes: Buffer;
+  device: LiveDevice;
+  scopeKey: string;
+  projectId: string;
+  commitSha: string | null;
+  branch: string | null;
+  screen: { width: number; height: number } | null;
+  label: string | null;
+  foregroundBundleId: string | null;
+  machineName?: string | null;
+  now: () => number;
+}
+
+/**
+ * Validate and persist an already-captured JPEG frame into the store and
+ * SQLite tables. Shared by local live captures and remote Mac captures.
+ */
+export async function persistCapturedFrame(
+  input: PersistCapturedFrameInput,
+): Promise<CaptureResult> {
+  const size = dimensions(input.bytes);
   if (size === null) {
     throw new Error("The simulator sent something that is not an image.");
   }
@@ -120,13 +159,16 @@ export async function capture(input: CaptureInput): Promise<CaptureResult> {
     scale,
     startedAt: at,
     expectedCount: 1,
-    meta: foreground.bundleId === null ? {} : { foregroundBundleId: foreground.bundleId },
+    meta: {
+      ...(input.foregroundBundleId === null ? {} : { foregroundBundleId: input.foregroundBundleId }),
+      ...(input.machineName ? { machineName: input.machineName } : {}),
+    },
   });
 
   let written: number;
   try {
     await input.store.ensureLookDir(input.scopeKey, lookId);
-    written = await input.store.write({ scopeKey: input.scopeKey, lookId, relPath }, bytes);
+    written = await input.store.write({ scopeKey: input.scopeKey, lookId, relPath }, input.bytes);
 
     // A missing thumbnail degrades the strip to full-size images — slow but
     // correct — so it is never allowed to fail the capture.
@@ -150,11 +192,11 @@ export async function capture(input: CaptureInput): Promise<CaptureResult> {
       thumbRelPath: madeThumb ? thumbRelPath : null,
       width: size.width,
       height: size.height,
-      contentHash: hashContent(bytes),
+      contentHash: hashContent(input.bytes),
       bytes: written,
       diffThreshold: null,
       sidecarJson: null,
-      foregroundBundleId: foreground.bundleId,
+      foregroundBundleId: input.foregroundBundleId,
       capturedAt: at,
     });
 
@@ -174,6 +216,9 @@ export async function capture(input: CaptureInput): Promise<CaptureResult> {
     throw error;
   }
 
+  const baseSummary = describeCapture(input.device.name, input.foregroundBundleId);
+  const summary = input.machineName ? `${baseSummary} (on ${input.machineName})` : baseSummary;
+
   return {
     lookId,
     frameId,
@@ -182,8 +227,8 @@ export async function capture(input: CaptureInput): Promise<CaptureResult> {
     width: size.width,
     height: size.height,
     bytes: written,
-    foregroundBundleId: foreground.bundleId,
-    summary: describeCapture(input.device.name, foreground.bundleId),
+    foregroundBundleId: input.foregroundBundleId,
+    summary,
   };
 }
 

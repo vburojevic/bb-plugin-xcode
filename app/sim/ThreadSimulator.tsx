@@ -20,7 +20,9 @@ import { DevicePicker } from "./DevicePicker";
 import { PANEL_PATH } from "./route";
 import { LivePanel } from "./LivePanel";
 import { ControlBar } from "./ControlBar";
+import { triggerRecordingDownload } from "./SimulatorsPanel";
 import { useLive } from "./useLive";
+import { formatBytes } from "../../src/sim/format.js";
 import type { rpcContract } from "../../src/sim/contract.js";
 import type { Step } from "../../src/sim/steps.js";
 
@@ -119,11 +121,27 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
           ) : null}
         </div>
 
-        {(live.devices?.devices.length ?? 0) > 0 ? (
+        {(live.devices?.devices.length ?? 0) > 0 || (live.devices?.remoteMachines?.length ?? 0) > 0 ? (
           <DevicePicker
             devices={live.devices}
             liveUdid={current?.udid ?? null}
             onPick={switchTo}
+            onRemoteCapture={(hostId, udid) =>
+              void live
+                .remoteCapture(hostId, udid)
+                .then((res) => toast.success(res.summary))
+                .catch((error: unknown) =>
+                  toast.error(error instanceof Error ? error.message : String(error)),
+                )
+            }
+            onRemoteBoot={(hostId, udid) =>
+              void live
+                .remoteBoot(hostId, udid)
+                .then((res) => (res.ok ? toast.success(res.message) : toast.error(res.message)))
+                .catch((error: unknown) =>
+                  toast.error(error instanceof Error ? error.message : String(error)),
+                )
+            }
             label="Change"
           />
         ) : null}
@@ -153,11 +171,34 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
             <ControlBar
               state={live.state}
               busy={busy}
+              recording={live.recording}
               onStep={onStep}
               onCapture={() => {
                 setBusy(true);
                 void live
                   .capture()
+                  .catch((error: unknown) => {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => setBusy(false));
+              }}
+              onStartRecording={() => {
+                setBusy(true);
+                void live
+                  .startRecording()
+                  .catch((error: unknown) => {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => setBusy(false));
+              }}
+              onStopRecording={() => {
+                setBusy(true);
+                void live
+                  .stopRecording()
+                  .then((saved) => {
+                    triggerRecordingDownload(saved);
+                    toast.success(`Saved ${saved.filename} (${formatBytes(saved.bytes)})`);
+                  })
                   .catch((error: unknown) => {
                     toast.error(error instanceof Error ? error.message : String(error));
                   })

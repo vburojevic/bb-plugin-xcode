@@ -775,6 +775,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           projectId: run.projectId,
           hostId: run.hostId,
         })),
+      hostClient,
     });
   } catch (error) {
     log.warn(`simulators unavailable: ${String(error)}`);

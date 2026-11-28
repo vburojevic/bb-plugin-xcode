@@ -75,7 +75,7 @@ export const CLI_COMMANDS = [
   {
     name: "shot",
     summary: "Capture one frame",
-    usage: "bb xcode sim shot [--out <path>] [--label <s>] [--json]",
+    usage: "bb xcode sim shot [--host <mac>] [--udid <id>] [--out <path>] [--label <s>] [--json]",
   },
   {
     name: "stills",
@@ -135,6 +135,11 @@ export const CLI_COMMANDS = [
     summary: "Run a short sequence of gestures",
     usage: 'bb xcode sim drive "tap 0.5,0.9; type hello; swipe up; rotate landscape-left"',
   },
+  {
+    name: "record",
+    summary: "Record the live simulator screen to MP4",
+    usage: "bb xcode sim record [status | start | stop] [--codec h264|hevc] [--fps N] [--json]",
+  },
 ];
 
 const AGENT_CAPTURE_COMMANDS = new Set([
@@ -143,6 +148,7 @@ const AGENT_CAPTURE_COMMANDS = new Set([
   "live",
   "shot",
   "drive",
+  "record",
   "stills",
   "look",
   "history",
@@ -253,6 +259,8 @@ export function makeCliCommands(base: Ctx): Record<string, PluginCliCommand> {
     shot: cliCommand({
       summary: "Capture one frame",
       options: {
+        host: { type: "string", description: "Enrolled remote Mac name or host id." },
+        udid: { type: "string", description: "Simulator name or UDID." },
         out: { type: "string", description: "Checkout-relative output path for the JPEG." },
         label: { type: "string", description: "Short name for the captured frame." },
         json: { type: "boolean", description: "Output JSON." },
@@ -264,6 +272,8 @@ export function makeCliCommands(base: Ctx): Record<string, PluginCliCommand> {
             shot(
               ctx,
               {
+                host: options.host ?? null,
+                udid: options.udid ?? null,
                 out: options.out ?? null,
                 label: options.label ?? null,
                 json: Boolean(options.json),
@@ -282,6 +292,28 @@ export function makeCliCommands(base: Ctx): Record<string, PluginCliCommand> {
       run({ options, positionals: pos, passthrough }, cliCtx) {
         const script = [...pos.script, ...passthrough].join(" ");
         return gated("drive", (ctx, c) => drive(ctx, { script, json: Boolean(options.json) }, c), cliCtx);
+      },
+    }),
+    record: cliCommand({
+      summary: "Record the live simulator screen to MP4",
+      options: {
+        codec: { type: "enum", values: ["h264", "hevc"] as const, description: "Video codec (h264 or hevc)." },
+        fps: { type: "integer", min: 1, max: 120, description: "Target frame rate (1-120)." },
+        json: { type: "boolean", description: "Output JSON." },
+      },
+      positionals: [{ name: "action", description: "status, start, or stop" }],
+      run({ options, positionals: pos }, cliCtx) {
+        return gated(
+          "record",
+          (ctx) =>
+            record(ctx, {
+              action: pos.action ?? "status",
+              codec: options.codec,
+              fps: options.fps,
+              json: Boolean(options.json),
+            }),
+          cliCtx,
+        );
       },
     }),
     stills: cliCommand({
@@ -498,18 +530,28 @@ async function status(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
 }
 
 async function devices(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
-  let result: Awaited<ReturnType<Ctx["live"]["devices"]>>;
-  try {
-    result = await ctx.live.devices();
-  } catch (error) {
+  const [localRes, remoteRes] = await Promise.allSettled([
+    ctx.live.devices(),
+    ctx.remote?.listDevices() ?? Promise.resolve([]),
+  ]);
+  const remoteMachines = remoteRes.status === "fulfilled" ? remoteRes.value : [];
+
+  if (localRes.status === "rejected" && remoteMachines.length === 0) {
+    const error = localRes.reason;
     const detail = error instanceof SimctlError ? error.message : String(error);
     return {
       exitCode: 1,
       stderr: `Xcode Simulators could not ask about simulators — ${detail}\n`,
     };
   }
-  if (opts.json) return json(result);
-  if (result.devices.length === 0) {
+  const result =
+    localRes.status === "fulfilled"
+      ? localRes.value
+      : { devices: [], bootedUdids: [], suggested: null, hasDrivableRuntime: false, installedPlatforms: [] };
+  if (opts.json) {
+    return json(remoteMachines.length > 0 ? { ...result, remoteMachines } : result);
+  }
+  if (result.devices.length === 0 && remoteMachines.length === 0) {
     return { exitCode: 0, stdout: "No simulators are installed.\n" };
   }
 
@@ -524,6 +566,24 @@ async function devices(ctx: Ctx, opts: { json: boolean }): Promise<CliResult> {
       const suffix = flags.length === 0 ? "" : `  (${flags.join(", ")})`;
       return `  ${device.name}  ${device.platform} ${device.osVersion}${suffix}`;
     });
+
+  for (const machine of remoteMachines) {
+    rows.push("");
+    rows.push(`On ${machine.name} (${machine.online ? "remote" : "offline"}):`);
+    if (!machine.online) {
+      rows.push(`  unavailable (${machine.error ?? "host offline"})`);
+      continue;
+    }
+    const available = machine.devices.filter((device) => device.isAvailable);
+    if (available.length === 0) {
+      rows.push("  No simulators installed.");
+      continue;
+    }
+    for (const device of available) {
+      const suffix = device.state === "Booted" ? "  (booted)" : "";
+      rows.push(`  ${device.name}  ${device.platform} ${device.osVersion}${suffix}`);
+    }
+  }
   return { exitCode: 0, stdout: fit(`${rows.join("\n")}\n`) };
 }
 
@@ -564,7 +624,7 @@ async function live(ctx: Ctx, opts: { device: string | null; stop: boolean }): P
  */
 async function shot(
   ctx: Ctx,
-  opts: { out: string | null; label: string | null; json: boolean },
+  opts: { host?: string | null; udid?: string | null; out: string | null; label: string | null; json: boolean },
   cliCtx: CliContext,
 ): Promise<CliResult> {
   const { label, out } = opts;
@@ -618,7 +678,12 @@ async function shot(
 
   let result;
   try {
-    result = await captureNow(ctx, label);
+    result = await captureNow(ctx, label, undefined, {
+      threadId: cliCtx.threadId,
+      projectId: cliCtx.projectId,
+      ...(opts.udid ? { udid: opts.udid } : {}),
+      ...(opts.host ? { host: opts.host } : {}),
+    });
   } catch (error) {
     return { exitCode: 1, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
   }
@@ -721,6 +786,56 @@ async function drive(
 
   if (opts.json) return json({ steps: log });
   return { exitCode: 0, stdout: fit(`${log.join("\n")}\n`) };
+}
+
+async function record(
+  ctx: Ctx,
+  opts: { action: string; codec?: "h264" | "hevc"; fps?: number; json: boolean },
+): Promise<CliResult> {
+  const handlers = makeRpcHandlers(ctx);
+  if (opts.action === "status") {
+    const state = handlers.liveRecordStatus();
+    if (opts.json) return json(state);
+    if (state.recording && state.deviceName !== null) {
+      return { exitCode: 0, stdout: `Recording ${state.deviceName} (${state.udid}).\n` };
+    }
+    if (state.last !== null) {
+      return {
+        exitCode: 0,
+        stdout: `Not recording. Last clip: ${state.last.filename} (${formatBytes(state.last.bytes)}).\nDownload: ${state.last.downloadUrl}\n`,
+      };
+    }
+    return { exitCode: 0, stdout: "Not recording.\n" };
+  }
+  if (opts.action === "start") {
+    try {
+      const started = await handlers.liveRecordStart({
+        ...(opts.codec === undefined ? {} : { codec: opts.codec }),
+        ...(opts.fps === undefined ? {} : { fps: opts.fps }),
+      });
+      if (opts.json) return json(started);
+      return {
+        exitCode: 0,
+        stdout: `Recording ${started.deviceName}. Stop with: bb xcode sim record stop\n`,
+      };
+    } catch (error) {
+      return { exitCode: 1, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
+    }
+  }
+  if (opts.action === "stop") {
+    try {
+      const saved = await handlers.liveRecordStop();
+      if (opts.json) return json(saved);
+      const sec = Math.max(1, Math.round(saved.durationMs / 1000));
+      return {
+        exitCode: 0,
+        stdout: `Saved ${saved.filename} (${sec}s, ${formatBytes(saved.bytes)}).\nDownload: ${saved.downloadUrl}\n`,
+      };
+    } catch (error) {
+      return { exitCode: 1, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
+    }
+  }
+  return { exitCode: 2, stderr: "bb xcode sim record [status | start | stop]\n" };
 }
 
 async function stills(

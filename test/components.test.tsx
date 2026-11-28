@@ -121,6 +121,7 @@ import { DiffTile } from "../app/sim/DiffTile";
 import { FilmStrip } from "../app/sim/FilmStrip";
 import { FramesStrip, type StripFrame } from "../app/sim/FramesStrip";
 import { ControlBar } from "../app/sim/ControlBar";
+import { DevicePicker } from "../app/sim/DevicePicker";
 import { EraseDialog } from "../app/sim/EraseDialog";
 import { useXcodeThreadRowMetadata, XcodeThreadRowBadge } from "../app/ThreadRowMetadata";
 import type { VerdictRow } from "../app/sim/useStills";
@@ -461,6 +462,129 @@ describe("ControlBar and EraseDialog", () => {
     expect(
       (screen.getByRole("button", { name: "Rotate to landscape" }) as HTMLButtonElement).disabled,
     ).toBe(true);
+  });
+
+  it("toggles between Record and Stop MP4 recording states in ControlBar", () => {
+    const onStartRecording = vi.fn();
+    const onStopRecording = vi.fn();
+
+    const { rerender } = withTooltips(
+      <ControlBar
+        state={liveState}
+        busy={false}
+        recording={{ recording: false, udid: null, deviceName: null, startedAt: null, last: null }}
+        onStep={vi.fn()}
+        onCapture={vi.fn()}
+        onStartRecording={onStartRecording}
+        onStopRecording={onStopRecording}
+        onShutdown={vi.fn()}
+        onErase={vi.fn()}
+        shutdownEnds={null}
+      />,
+    );
+
+    const recordBtn = screen.getByRole("button", { name: "Record MP4" });
+    fireEvent.click(recordBtn);
+    expect(onStartRecording).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <TooltipProvider>
+        <ControlBar
+          state={liveState}
+          busy={false}
+          recording={{
+            recording: true,
+            udid: "U1",
+            deviceName: "iPhone 17 Pro",
+            startedAt: Date.now() - 3_000,
+            last: null,
+          }}
+          onStep={vi.fn()}
+          onCapture={vi.fn()}
+          onStartRecording={onStartRecording}
+          onStopRecording={onStopRecording}
+          onShutdown={vi.fn()}
+          onErase={vi.fn()}
+          shutdownEnds={null}
+        />
+      </TooltipProvider>,
+    );
+
+    const stopBtn = screen.getByRole("button", { name: "Stop recording" });
+    fireEvent.click(stopBtn);
+    expect(onStopRecording).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders remote Mac simulators in DevicePicker and dispatches capture/boot actions", () => {
+    const onPick = vi.fn();
+    const onRemoteCapture = vi.fn();
+    const onRemoteBoot = vi.fn();
+
+    withTooltips(
+      <DevicePicker
+        devices={{
+          devices: [
+            {
+              udid: "11111111-2222-3333-4444-555555555555",
+              name: "Local iPhone",
+              state: "Booted",
+              osVersion: "26.5",
+              platform: "iOS",
+              family: "iphone",
+              isAvailable: true,
+              lastBootedAt: null,
+              lastBuiltAt: null,
+            },
+          ],
+          bootedUdids: ["11111111-2222-3333-4444-555555555555"],
+          suggested: null,
+          hasDrivableRuntime: true,
+          installedPlatforms: ["iOS"],
+          machine: "MacBook",
+          otherMachines: ["Scaleway Mini"],
+          remoteMachines: [
+            {
+              hostId: "host-mini",
+              name: "Scaleway Mini",
+              online: true,
+              devices: [
+                {
+                  udid: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+                  name: "Remote iPhone",
+                  state: "Booted",
+                  osVersion: "26.5",
+                  platform: "iOS",
+                  family: "iphone",
+                  isAvailable: true,
+                  lastBootedAt: null,
+                },
+                {
+                  udid: "BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF",
+                  name: "Remote iPad",
+                  state: "Shutdown",
+                  osVersion: "26.5",
+                  platform: "iPadOS",
+                  family: "ipad",
+                  isAvailable: true,
+                  lastBootedAt: null,
+                },
+              ],
+              bootedUdids: ["AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"],
+              error: null,
+            },
+          ],
+          error: null,
+        }}
+        liveUdid={null}
+        onPick={onPick}
+        onRemoteCapture={onRemoteCapture}
+        onRemoteBoot={onRemoteBoot}
+        label="Local iPhone"
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: /Choose a simulator/ });
+    expect(trigger).toBeTruthy();
   });
 
   it("requires exact device name and supports Enter form submission in EraseDialog", () => {

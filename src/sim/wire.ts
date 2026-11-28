@@ -18,6 +18,7 @@
 import type { BbPluginApi, PluginCliCommand } from "@get-bb/plugin-sdk";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
+import { Readable } from "node:stream";
 
 import { rpcContract } from "./contract.js";
 import { CHANNEL } from "./channel.js";
@@ -56,6 +57,9 @@ import {
   makeStreamStatusTool,
 } from "./tools.js";
 import { LiveStreamStatsStore } from "./live-stream-stats.js";
+import { RECORDING_ID_PATTERN, RecordingManager } from "./recording.js";
+import { createRemoteSimBridge } from "./remote-sim.js";
+import type { HostCaller } from "../remote.js";
 import { applyPrune, planPrune, sweepLegacyStillsResults, sweepServeSimLogs } from "./prune.js";
 import { DEMO_TTL_MS, type DemoState } from "./demos.js";
 import { coalesce, detach, safely } from "./safe.js";
@@ -124,6 +128,8 @@ export interface SimulatorHost {
    * question the tracker half has been answering all along without being asked.
    */
   recentDestinations(limit: number): readonly RunDestination[];
+  /** Authenticated `bb.host` worker RPC client for enrolled remote Macs. */
+  hostClient?: HostCaller;
 }
 
 export type SimulatorCliRun = (
@@ -416,8 +422,47 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     deviceQuery: string | null,
     callerSignal?: AbortSignal,
   ): Promise<{ handle: { lookId: string | null; queued: number }; promise: Promise<string> }> => {
-      // Stills builds on the server's own filesystem; Live does not care.
-      if (scope.checkoutElsewhere !== null) throw new Error(scope.checkoutElsewhere);
+      // Stills on an enrolled remote Mac runs inside that Mac's `bb.host` worker
+      // and transfers bounded PNG frames back to the server's FrameStore + odiff.
+      if (scope.checkoutElsewhere !== null) {
+        if (scope.hostId != null && remote !== undefined) {
+          const remotes = await remote.listRemoteHosts();
+          const targetHost = remotes.find((entry) => entry.id === scope.hostId);
+          if (targetHost !== undefined) {
+            const probes = await getPreflight();
+            const wanted = (deviceQuery ?? settings.stillsDevice).trim();
+            const enqueued = queue.enqueue(
+              {
+                key: {
+                  udid: `remote:${targetHost.id}`,
+                  scopeKey: scope.scope.scopeKey,
+                  deviceKey: wanted === "" ? "default" : wanted,
+                },
+                run: (signal) =>
+                  remote.runStills(ctx, {
+                    hostId: targetHost.id,
+                    scope,
+                    device: wanted === "" ? null : wanted,
+                    odiffPath: probes.odiffPath,
+                    globalThreshold: settings.diffThreshold,
+                    signal,
+                  }),
+              },
+              callerSignal,
+            );
+            detach(
+              () =>
+                enqueued.promise.then((lookId) => {
+                  if (lookId !== "") linkRunToThread(scope.projectId, lookId);
+                  pruneIfDue();
+                }),
+              (error) => log("error", `remote stills run failed: ${describe(error)}`),
+            );
+            return { handle: { lookId: null, queued: enqueued.queued }, promise: enqueued.promise };
+          }
+        }
+        throw new Error(scope.checkoutElsewhere);
+      }
 
       const devices = await driver.list();
       const wanted = deviceQuery ?? settings.stillsDevice;
@@ -663,6 +708,21 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   let demoState: DemoState | null = null;
   let reserveFrameBytes: (incomingBytes: number) => Promise<void> = async () => {};
+  const recordings = new RecordingManager({
+    pluginId: bb.pluginId,
+    recordingsDir: join(dataDir, "recordings"),
+    onChanged: () => publish("live"),
+    onError: (message) => log("warn", message),
+  });
+  const remote =
+    host.hostClient === undefined
+      ? undefined
+      : createRemoteSimBridge({
+          hostClient: host.hostClient,
+          listHosts: async () =>
+            (await bb.sdk.hosts.list()).map((entry) => ({ id: entry.id, name: entry.name })),
+          serverHostId: () => resolveHostId(),
+        });
 
   const ctx: Ctx = {
     pluginId: bb.pluginId,
@@ -841,6 +901,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       return written;
     },
 
+    recordings,
+    ...(remote === undefined ? {} : { remote }),
     isDisposed,
   };
 
@@ -970,6 +1032,45 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     { auth: "local" },
   );
 
+  /**
+   * Finalized MP4 screen recording download, streamed directly off disk.
+   *
+   * `?id=rec_<16 hex>`. Validated strictly against `RECORDING_ID_PATTERN` and
+   * opened with `O_NOFOLLOW` after realpath containment inside
+   * `<dataDir>/recordings`.
+   */
+  bb.http.route(
+    "GET",
+    "/recording",
+    async (context) => {
+      const id = context.req.query("id") ?? "";
+      if (!RECORDING_ID_PATTERN.test(id)) {
+        return context.text("Not found", 404);
+      }
+      const opened = await recordings.openDownload(id);
+      if (opened === null) {
+        return context.text("This recording is no longer on disk.", 404);
+      }
+      const safeFilename = /^[A-Za-z0-9._-]+$/.test(opened.filename)
+        ? opened.filename
+        : `simulator-${id}.mp4`;
+      const stream = Readable.toWeb(
+        opened.handle.createReadStream({ autoClose: true }),
+      ) as ReadableStream<Uint8Array>;
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "video/mp4",
+          "Content-Length": String(opened.bytes),
+          "Content-Disposition": `attachment; filename="${safeFilename}"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    },
+    { auth: "local" },
+  );
+
   // ---------------------------------------------------------------------------
   // Background service
   // ---------------------------------------------------------------------------
@@ -1088,6 +1189,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   bb.onDispose(() => {
     for (const unsub of unsubscribeRealtime) unsub();
     flush.cancel();
+    recordings.dispose();
     leases.releaseAll();
     queue.abortAll();
     detach(

@@ -722,4 +722,86 @@ describe("the stream capability", () => {
     resolvers.splice(0).forEach((release) => release());
     expect((await nextReq).status).toBe(200);
   });
+
+  it("keeps recording routes master-header-only and streams MP4 unbuffered", async () => {
+    const streamKey = "v".repeat(43);
+    const capability = deriveStreamCapability(streamKey, UDID);
+    const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    const harness = await start(SECRET, streamKey, (res, req) => {
+      if (req.url?.includes("/recording/stop")) {
+        res.writeHead(200, {
+          "Content-Type": "video/mp4",
+          "Content-Length": String(mp4Bytes.byteLength),
+          "Content-Disposition": 'attachment; filename="clip.mp4"',
+        });
+        res.end(mp4Bytes);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ recording: true, startedAt: "2026-01-01T00:00:00.000Z", token: "tok1" }));
+    });
+
+    // Unauthenticated and stream-capability attempts are rejected with 401.
+    expect((await fetch(`${harness.base}/helper/${UDID}/recording`)).status).toBe(401);
+    expect((await fetch(`${harness.base}/helper/${UDID}/recording?k=${capability}`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/start?k=${capability}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/stop?k=${capability}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(401);
+
+    // Wrong HTTP methods return 404.
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/start`, {
+          method: "GET",
+          headers: { [SECRET_HEADER]: SECRET },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/stop`, {
+          method: "GET",
+          headers: { [SECRET_HEADER]: SECRET },
+        })
+      ).status,
+    ).toBe(404);
+
+    // Master secret reaches all three recording routes and streams MP4 bytes verbatim.
+    const statusRes = await fetch(`${harness.base}/helper/${UDID}/recording`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(statusRes.status).toBe(200);
+
+    const startRes = await fetch(`${harness.base}/helper/${UDID}/recording/start?codec=h264&fps=60`, {
+      method: "POST",
+      headers: { [SECRET_HEADER]: SECRET, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(startRes.status).toBe(200);
+    expect(await startRes.json()).toMatchObject({ recording: true, token: "tok1" });
+
+    const stopRes = await fetch(`${harness.base}/helper/${UDID}/recording/stop?token=tok1`, {
+      method: "POST",
+      headers: { [SECRET_HEADER]: SECRET, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(stopRes.status).toBe(200);
+    expect(stopRes.headers.get("content-type")).toBe("video/mp4");
+    expect(Buffer.from(await stopRes.arrayBuffer())).toEqual(mp4Bytes);
+  });
 });

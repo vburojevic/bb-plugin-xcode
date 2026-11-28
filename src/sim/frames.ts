@@ -100,6 +100,10 @@ export interface LookMeta {
   checkoutPath?: string;
   /** A frame identity that was captured while this bundle was in front. */
   foregroundBundleId?: string;
+  /** Display name of the remote enrolled Mac when captured or rendered via `bb.host`. */
+  remoteHost?: string;
+  /** Display name of the remote enrolled Mac for a live capture. */
+  machineName?: string;
 }
 
 export function parseLookMeta(json: string | null | undefined): LookMeta {
@@ -132,6 +136,8 @@ export function parseLookMeta(json: string | null | undefined): LookMeta {
   if (typeof record.resultBundleRelPath === "string") meta.resultBundleRelPath = record.resultBundleRelPath;
   if (typeof record.checkoutPath === "string") meta.checkoutPath = record.checkoutPath;
   if (typeof record.foregroundBundleId === "string") meta.foregroundBundleId = record.foregroundBundleId;
+  if (typeof record.remoteHost === "string") meta.remoteHost = record.remoteHost;
+  if (typeof record.machineName === "string") meta.machineName = record.machineName;
   return meta;
 }
 

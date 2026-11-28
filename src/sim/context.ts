@@ -175,6 +175,10 @@ export interface Ctx {
     rootPath: string,
     frameId: string,
   ): Promise<{ ok: true; path: string } | { ok: false; reason: string }>;
+  /** Server-owned MP4 recording session manager (`serve-sim` 0.1.49+). */
+  recordings?: import("./recording.js").RecordingManager;
+  /** Authenticated `bb.host` bridge for simulators and Stills on other enrolled Macs. */
+  remote?: import("./remote-sim.js").RemoteSimBridge;
   isDisposed(): boolean;
 }
 

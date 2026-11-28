@@ -353,9 +353,18 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async devices() {
-      const machines = await ctx.machines();
-      try {
-        const result = await ctx.live.devices();
+      const [machines, localRes, remoteRes] = await Promise.all([
+        ctx.machines(),
+        ctx.live.devices().then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+        ctx.remote
+          ? ctx.remote.listDevices().catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      if (localRes.ok) {
+        const result = localRes.value;
         // The tracker half already parses `-destination` off every xcodebuild
         // it sees; folding it in here is what makes "recently used" mean "the
         // device your work ran on", not merely "a device that was booted".
@@ -378,26 +387,28 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
           installedPlatforms: result.installedPlatforms,
           machine: machines.current,
           otherMachines: machines.others,
+          remoteMachines: remoteRes,
           error: null,
         };
-      } catch (error) {
-        // A failed `simctl list` is not "no devices exist". Saying so to
-        // someone with twelve simulators is how a tool loses trust in one
-        // screen.
-        return {
-          devices: [],
-          bootedUdids: [],
-          suggested: null,
-          hasDrivableRuntime: false,
-          installedPlatforms: [],
-          machine: machines.current,
-          otherMachines: machines.others,
-          error:
-            error instanceof SimctlError
-              ? `Xcode Simulators could not ask about simulators — ${error.message}`
-              : "Xcode Simulators could not ask about simulators — `xcrun simctl list` failed.",
-        };
       }
+      const error = localRes.error;
+      // A failed `simctl list` is not "no devices exist". Saying so to
+      // someone with twelve simulators is how a tool loses trust in one
+      // screen.
+      return {
+        devices: [],
+        bootedUdids: [],
+        suggested: null,
+        hasDrivableRuntime: false,
+        installedPlatforms: [],
+        machine: machines.current,
+        otherMachines: machines.others,
+        remoteMachines: remoteRes,
+        error:
+          error instanceof SimctlError
+            ? `Xcode Simulators could not ask about simulators — ${error.message}`
+            : "Xcode Simulators could not ask about simulators — `xcrun simctl list` failed.",
+      };
     },
 
     async liveState({ reportStall, stallCleared }: { reportStall?: boolean; stallCleared?: boolean }) {
@@ -467,6 +478,7 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         });
         if (!approved) throw new Error("Erase was not confirmed.");
         releasePanelGesture();
+        ctx.recordings?.onDeviceStopped(erase);
         await ctx.live.erase(erase);
       } else if (shutdown !== undefined) {
         const target = ctx.live.currentDevice();
@@ -480,9 +492,11 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         });
         if (!approved) throw new Error("Shutdown was not confirmed.");
         releasePanelGesture();
+        ctx.recordings?.onDeviceStopped(shutdown);
         await ctx.live.shutdown(shutdown);
       } else {
         releasePanelGesture();
+        ctx.recordings?.onDeviceStopped();
         await ctx.live.stop();
       }
       return toLiveStateDto(ctx, ctx.live.state());
@@ -528,6 +542,157 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
       if (scope === null) return { frames: [] };
       const frames = recentCaptures(ctx.db, scope.scope.scopeKey, device.udid, limit ?? 12);
       return { frames: frames.map((frame) => toFrameDto(ctx.pluginId, frame)) };
+    },
+
+    liveRecordStatus() {
+      if (ctx.recordings === undefined) {
+        return { recording: false, udid: null, deviceName: null, startedAt: null, last: null };
+      }
+      return ctx.recordings.status();
+    },
+
+    async liveRecordStart({ codec, fps }: { codec?: "h264" | "hevc"; fps?: number }) {
+      if (ctx.recordings === undefined) {
+        throw new Error("Simulator video recording is not available on this server.");
+      }
+      const device = ctx.live.currentDevice();
+      if (device === null) throw new Error("No simulator is running.");
+      const address = ctx.live.address();
+      if (address === null) throw new Error("The capture host is not running.");
+      const lease = ctx.leases.acquire(null, device.udid);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        return await ctx.recordings.start(address, device, {
+          ...(codec === undefined ? {} : { codec }),
+          ...(fps === undefined ? {} : { fps }),
+        });
+      } finally {
+        lease.release();
+      }
+    },
+
+    async liveRecordStop() {
+      if (ctx.recordings === undefined) {
+        throw new Error("Simulator video recording is not available on this server.");
+      }
+      const address = ctx.live.address();
+      if (address === null) throw new Error("The capture host is not running.");
+      return ctx.recordings.stop(address);
+    },
+
+    async remoteSimBoot({
+      hostId,
+      udid,
+      threadId,
+      projectId,
+    }: {
+      hostId: string;
+      udid: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      if (ctx.remote === undefined) {
+        throw new Error("Remote Mac simulators are not available on this server.");
+      }
+      const hosts = await ctx.remote.listRemoteHosts();
+      const target = hosts.find((entry) => entry.id === hostId);
+      if (target === undefined) {
+        throw new Error(`Unknown remote Mac "${hostId}".`);
+      }
+      const confirmHints = {
+        threadId,
+        projectId:
+          projectId ??
+          (threadId == null ? (await ctx.scopeForThread(null))?.projectId ?? null : null),
+      };
+      const approved = await ctx.confirmAction(confirmHints, {
+        title: `Boot simulator on ${target.name}?`,
+        facts: [`Machine: ${target.name}`, `Simulator UDID: ${udid}`],
+        confirmLabel: "Boot simulator",
+      });
+      if (!approved) throw new Error("Remote simulator boot was not confirmed.");
+      const result = await ctx.remote.boot(target.id, udid);
+      ctx.publish("live");
+      return result;
+    },
+
+    async remoteSimShutdown({
+      hostId,
+      udid,
+      threadId,
+      projectId,
+    }: {
+      hostId: string;
+      udid: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      if (ctx.remote === undefined) {
+        throw new Error("Remote Mac simulators are not available on this server.");
+      }
+      const hosts = await ctx.remote.listRemoteHosts();
+      const target = hosts.find((entry) => entry.id === hostId);
+      if (target === undefined) {
+        throw new Error(`Unknown remote Mac "${hostId}".`);
+      }
+      const confirmHints = {
+        threadId,
+        projectId:
+          projectId ??
+          (threadId == null ? (await ctx.scopeForThread(null))?.projectId ?? null : null),
+      };
+      const approved = await ctx.confirmAction(confirmHints, {
+        title: `Shut down simulator on ${target.name}?`,
+        facts: [`Machine: ${target.name}`, `Simulator UDID: ${udid}`],
+        confirmLabel: "Shut down",
+      });
+      if (!approved) throw new Error("Remote simulator shutdown was not confirmed.");
+      const result = await ctx.remote.shutdown(target.id, udid);
+      ctx.publish("live");
+      return result;
+    },
+
+    async remoteSimCapture({
+      hostId,
+      udid,
+      label,
+      threadId,
+      projectId,
+    }: {
+      hostId: string;
+      udid: string;
+      label?: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      if (ctx.remote === undefined) {
+        throw new Error("Remote Mac simulators are not available on this server.");
+      }
+      const hosts = await ctx.remote.listRemoteHosts();
+      const target = hosts.find((entry) => entry.id === hostId);
+      if (target === undefined) {
+        throw new Error(`Unknown remote Mac "${hostId}".`);
+      }
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
+      if (scope === null) {
+        throw new Error("Xcode Simulators could not work out which project this is.");
+      }
+      const lease = ctx.leases.acquire(threadId ?? null, `remote:${target.id}:${udid}`);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const result = await ctx.remote.capture(ctx, {
+          hostId: target.id,
+          udid,
+          scope,
+          label: label ?? null,
+        });
+        const frame = getFrame(ctx.db, result.frameId);
+        if (frame === null) throw new Error("The capture was written but could not be read back.");
+        ctx.publish("look");
+        return { frame: toFrameDto(ctx.pluginId, frame), summary: result.summary };
+      } finally {
+        lease.release();
+      }
     },
 
     async purgePreview() {
@@ -704,7 +869,44 @@ export interface CaptureNowOptions {
   threadId?: string | null;
   projectId?: string | null;
   udid?: string | null;
+  /** Target an enrolled remote Mac by name or host id over `bb.host`. */
+  host?: string | null;
   signal?: AbortSignal;
+}
+
+async function resolveRemoteCaptureUdid(
+  ctx: Ctx,
+  hostId: string,
+  hostName: string,
+  wanted: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (ctx.remote === undefined) {
+    throw new Error("Remote Mac simulators are not available on this server.");
+  }
+  const machines = await ctx.remote.listDevices(signal);
+  const machine = machines.find((entry) => entry.hostId === hostId);
+  if (machine === undefined || !machine.online) {
+    throw new Error(`${hostName} is offline or unavailable.`);
+  }
+  const lowered = wanted.trim().toLowerCase();
+  if (lowered !== "") {
+    const matched =
+      machine.devices.find((d) => d.udid.toLowerCase() === lowered) ??
+      machine.devices.find((d) => d.name.toLowerCase() === lowered);
+    if (matched === undefined) {
+      throw new Error(`No simulator matched "${wanted}" on ${hostName}.`);
+    }
+    if (matched.state !== "Booted") {
+      throw new Error(`${matched.name} on ${hostName} is not booted.`);
+    }
+    return matched.udid;
+  }
+  const booted = machine.devices.filter((d) => d.state === "Booted");
+  if (booted.length === 0) {
+    throw new Error(`No simulator is booted on ${hostName}.`);
+  }
+  return booted[0]!.udid;
 }
 
 export async function captureNow(
@@ -713,8 +915,40 @@ export async function captureNow(
   settleMs?: number,
   options?: CaptureNowOptions,
 ): Promise<Awaited<ReturnType<typeof capture>>> {
-  const current = ctx.live.currentDevice();
   const wanted = options?.udid?.trim() ?? "";
+  const explicitHost = options?.host?.trim() ?? "";
+
+  if (explicitHost !== "") {
+    if (ctx.remote === undefined) {
+      throw new Error("Remote Mac simulators are not available on this server.");
+    }
+    const target = await ctx.remote.resolveRemoteHost(explicitHost);
+    if (target === null) {
+      throw new Error(`No enrolled remote Mac matched "${explicitHost}".`);
+    }
+    const scope = await ctx.scopeForInvocation(
+      cleanScopeHints({ threadId: options?.threadId, projectId: options?.projectId }),
+    );
+    if (scope === null) {
+      throw new Error("Xcode Simulators could not work out which project this is.");
+    }
+    const remoteUdid = await resolveRemoteCaptureUdid(
+      ctx,
+      target.id,
+      target.name,
+      wanted,
+      options?.signal,
+    );
+    return ctx.remote.capture(ctx, {
+      hostId: target.id,
+      udid: remoteUdid,
+      scope,
+      label,
+      signal: options?.signal,
+    });
+  }
+
+  const current = ctx.live.currentDevice();
   let device = current;
   let screen = ctx.live.state().screen;
 
@@ -725,6 +959,30 @@ export async function captureNow(
       const devices = await ctx.driver.list(options?.signal);
       const matched = findDeviceByNameOrUdid(devices, wanted);
       if (matched === null) {
+        if (ctx.remote !== undefined) {
+          const scope = await ctx.scopeForInvocation(
+            cleanScopeHints({ threadId: options?.threadId, projectId: options?.projectId }),
+          );
+          if (scope !== null && scope.checkoutElsewhere !== null && scope.hostId != null) {
+            const target = (await ctx.remote.listRemoteHosts()).find((h) => h.id === scope.hostId);
+            if (target !== undefined) {
+              const remoteUdid = await resolveRemoteCaptureUdid(
+                ctx,
+                target.id,
+                target.name,
+                wanted,
+                options?.signal,
+              );
+              return ctx.remote.capture(ctx, {
+                hostId: target.id,
+                udid: remoteUdid,
+                scope,
+                label,
+                signal: options?.signal,
+              });
+            }
+          }
+        }
         throw new Error(`No simulator matched "${wanted}".`);
       }
       if (matched.state !== "Booted") {
@@ -735,7 +993,33 @@ export async function captureNow(
     }
   }
 
-  if (device === null) throw new Error("No simulator is running.");
+  if (device === null) {
+    if (ctx.remote !== undefined) {
+      const scope = await ctx.scopeForInvocation(
+        cleanScopeHints({ threadId: options?.threadId, projectId: options?.projectId }),
+      );
+      if (scope !== null && scope.checkoutElsewhere !== null && scope.hostId != null) {
+        const target = (await ctx.remote.listRemoteHosts()).find((h) => h.id === scope.hostId);
+        if (target !== undefined) {
+          const remoteUdid = await resolveRemoteCaptureUdid(
+            ctx,
+            target.id,
+            target.name,
+            wanted,
+            options?.signal,
+          );
+          return ctx.remote.capture(ctx, {
+            hostId: target.id,
+            udid: remoteUdid,
+            scope,
+            label,
+            signal: options?.signal,
+          });
+        }
+      }
+    }
+    throw new Error("No simulator is running.");
+  }
   const address = ctx.live.address();
   if (address === null) throw new Error("The capture host is not running.");
   const scope = await ctx.scopeForInvocation(

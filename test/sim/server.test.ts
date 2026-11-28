@@ -162,6 +162,7 @@ describe("registrations", () => {
       { method: "GET", path: "/presence", auth: "local" },
       { method: "GET", path: "/stream", auth: "local" },
       { method: "GET", path: "/image", auth: "local" },
+      { method: "GET", path: "/recording", auth: "local" },
     ]);
     // Registered only when `allowAgentCapture` is on. A captured frame is sent
     // to the model provider, and a setting that turns that off has to actually

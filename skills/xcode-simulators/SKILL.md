@@ -42,21 +42,27 @@ Do not share or tunnel any port this plugin uses, and do not ask the user to exp
 ## The commands
 
 ```
-bb xcode sim doctor              every prerequisite, its state, and the fix
-bb xcode sim devices             simulators, marking booted and which is live
-bb xcode sim live [<device>]     start watching one
-bb xcode sim shot [--label <s>]  capture one frame
-bb xcode sim drive "<script>"    tap 0.5,0.9; type hello; swipe up; rotate landscape-left
-bb xcode sim stills              render every preview and diff it
-bb xcode sim look [<lookId>]     one run's verdict
-bb xcode sim history <identity>  one preview's frames over time, with commits
-bb xcode sim baseline            show, set or clear what runs compare against
-bb xcode sim onboard [--apply]   what Stills needs from this repo
-bb xcode sim card <lookId>       the directive for a run (never hand-write one)
-bb xcode sim purge [--dry-run]   report, then remove, every stored frame
+bb xcode sim doctor                               every prerequisite, its state, and the fix
+bb xcode sim devices                              simulators on this Mac and enrolled remote Macs
+bb xcode sim live [<device>]                      start watching one
+bb xcode sim shot [--host <mac>] [--udid <id>]    capture one frame (local or remote Mac)
+bb xcode sim record [status|start|stop]           record the live simulator screen to MP4
+bb xcode sim drive "<script>"                     tap 0.5,0.9; type hello; swipe up; rotate landscape-left
+bb xcode sim stills                               render every preview and diff it (local or remote Mac)
+bb xcode sim look [<lookId>]                      one run's verdict
+bb xcode sim history <identity>                   one preview's frames over time, with commits
+bb xcode sim baseline                             show, set or clear what runs compare against
+bb xcode sim onboard [--apply]                    what Stills needs from this repo
+bb xcode sim card <lookId>                        the directive for a run (never hand-write one)
+bb xcode sim purge [--dry-run]                    report, then remove, every stored frame
 ```
 
 Run `bb xcode sim doctor` first when something does not work. Every line it prints includes the fix.
+
+## Remote Macs and MP4 recordings
+
+- **Remote Mac simulators and Stills run over `bb.host`.** When a thread's checkout lives on another enrolled Mac, `simulator_stills` and `bb xcode sim stills` build and render previews inside that Mac's `bb.host` worker and transfer bounded PNG frames back to the server for baseline diffing. Use `bb xcode sim shot --host <mac>` or click a remote device in the device picker to capture a frame without opening any port or tunnel.
+- **MP4 screen recording stays local and private.** Use the Record button in the live control bar or `bb xcode sim record start` / `bb xcode sim record stop` to capture a native 60fps MP4 via `serve-sim` (`h264` or `hevc`, auto-capped at 5 minutes and 128 MiB). Clips download through bb's local-auth `/recording` route.
 
 ## Things that will surprise you
 
