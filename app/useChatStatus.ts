@@ -9,7 +9,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
 
 import { XCODE_CHANNEL } from "../src/channel";
 import type { rpcContract } from "../src/contract";
@@ -38,14 +38,22 @@ export function useChatStatus(
   seed?: ChatStatus | null,
 ): ChatStatusState {
   const rpc = useRpc<typeof rpcContract>();
+  const connection = useRealtimeConnectionState();
   const [data, setData] = useState<ChatStatus | null>(seed ?? null);
   const [error, setError] = useState(false);
   const inFlight = useRef(false);
   const pending = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
     if (seed) {
-      setData((current) => current ?? seed);
+      if (mounted.current) setData((current) => current ?? seed);
       return;
     }
     if (inFlight.current) {
@@ -55,18 +63,22 @@ export function useChatStatus(
     inFlight.current = true;
     try {
       const result = await rpc.call("chatStatus", { threadId, runId });
+      if (!mounted.current) return;
       setData(result as ChatStatus);
       setError(false);
     } catch {
-      setError(true);
+      if (mounted.current) setError(true);
     } finally {
       inFlight.current = false;
-      if (pending.current) {
+      if (pending.current && mounted.current) {
         pending.current = false;
-        void load();
+        void loadRef.current();
       }
     }
   }, [rpc, threadId, runId, seed]);
+
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   // Trailing-edge throttle over the channel: a burst of publishes collapses
   // into at most one refetch per MIN_REFETCH_MS, and the last one always runs
@@ -79,20 +91,35 @@ export function useChatStatus(
     const wait = Math.max(0, MIN_REFETCH_MS - (Date.now() - lastAt.current));
     timer.current = setTimeout(() => {
       timer.current = null;
+      if (!mounted.current) return;
       lastAt.current = Date.now();
-      void load();
+      void loadRef.current();
     }, wait);
-  }, [load]);
+  }, []);
 
   useEffect(() => {
     lastAt.current = Date.now();
     void load();
   }, [load]);
+
+  const prevConnection = useRef(connection);
+  useEffect(() => {
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected") {
+      lastAt.current = Date.now();
+      void loadRef.current();
+    }
+  }, [connection]);
+
   useRealtime(XCODE_CHANNEL, schedule);
 
   useEffect(
     () => () => {
-      if (timer.current) clearTimeout(timer.current);
+      if (timer.current) {
+        clearTimeout(timer.current);
+        timer.current = null;
+      }
     },
     [],
   );

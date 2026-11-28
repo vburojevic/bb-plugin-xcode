@@ -167,24 +167,41 @@ export class LocalMachine implements MachineIO {
   ): Promise<RootManifests[]> {
     const notBefore = this.deps.notBefore?.() ?? null;
     const out: RootManifests[] = [];
-    for (const { path: root } of roots) {
+    for (const { path: root, ifModifiedSince } of roots) {
       if (signal?.aborted) break;
-      const domains: RootManifests["domains"] = [];
+      const files: Array<{ kind: "build" | "test"; path: string; mtimeMs: number }> = [];
       for (const domain of LOG_DOMAINS) {
         const manifestPath = join(root, "Logs", domain.dir, "LogStoreManifest.plist");
+        const info = await stat(manifestPath).catch(() => null);
+        if (info?.isFile()) {
+          files.push({ kind: domain.kind, path: manifestPath, mtimeMs: info.mtimeMs });
+        }
+      }
+      const workspace = await this.workspaceOf(root);
+      const newest = Math.max(0, ...files.map((file) => file.mtimeMs));
+      if (ifModifiedSince !== null && files.length > 0 && newest <= ifModifiedSince) {
+        out.push({ root, workspace, domains: [] });
+        continue;
+      }
+      const domains: RootManifests["domains"] = [];
+      let unread = false;
+      for (const file of files) {
+        if (signal?.aborted) break;
         let xml: string;
         try {
-          xml = await readTextFileBounded(manifestPath, MAX_LOG_MANIFEST_BYTES);
+          xml = await readTextFileBounded(file.path, MAX_LOG_MANIFEST_BYTES);
         } catch {
+          unread = true;
           continue;
         }
         const entries = parseManifest(xml).filter(
           (entry) =>
             notBefore === null || entry.startedAt === null || entry.startedAt >= notBefore,
         );
-        domains.push({ kind: domain.kind, mtimeMs: null, entries });
+        domains.push({ kind: file.kind, mtimeMs: file.mtimeMs, entries });
       }
-      out.push({ root, workspace: await this.workspaceOf(root), domains });
+      if (unread) for (const domain of domains) domain.mtimeMs = null;
+      out.push({ root, workspace, domains });
     }
     return out;
   }
@@ -195,11 +212,17 @@ export class LocalMachine implements MachineIO {
     for (const root of roots) {
       for (const bundle of await findTestResultBundles(root)) candidates.add(bundle);
     }
+    const list = [...candidates];
     const finalized = new Set<string>();
-    for (const bundle of candidates) {
-      if (await isFinalized(bundle)) finalized.add(bundle);
+    const CONCURRENCY = 32;
+    for (let i = 0; i < list.length; i += CONCURRENCY) {
+      const slice = list.slice(i, i + CONCURRENCY);
+      const flags = await Promise.all(slice.map((bundle) => isFinalized(bundle)));
+      for (let j = 0; j < slice.length; j += 1) {
+        if (flags[j]) finalized.add(slice[j]!);
+      }
     }
-    return { candidates: [...candidates], finalized };
+    return { candidates: list, finalized };
   }
 
   async parseBundle(path: string): Promise<ParsedBundle> {
@@ -233,10 +256,12 @@ export async function parseBundleWith(
   path: string,
   query: (tool: string, args: readonly string[]) => Promise<unknown | null>,
 ): Promise<ParsedBundle> {
-  const build = parseBuildResults(await query(tool, ["get", "build-results", "--path", path]));
-  const summary = parseTestSummary(
-    await query(tool, ["get", "test-results", "summary", "--path", path]),
-  );
+  const [rawBuild, rawSummary] = await Promise.all([
+    query(tool, ["get", "build-results", "--path", path]),
+    query(tool, ["get", "test-results", "summary", "--path", path]),
+  ]);
+  const build = parseBuildResults(rawBuild);
+  const summary = parseTestSummary(rawSummary);
   if (!build && !summary) return { status: "empty" };
   const tests =
     summary && summary.total > 0

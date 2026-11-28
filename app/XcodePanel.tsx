@@ -6,7 +6,7 @@
  * tab-local state on the thread-panel surface.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useBbNavigate,
   useRealtime,
@@ -34,7 +34,7 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
-import { XCODE_CHANNEL } from "../src/channel";
+import { XCODE_CHANNEL, isLiveProgressPayload } from "../src/channel";
 import type { rpcContract } from "../src/contract";
 import { formatRelative } from "./format";
 import { PANEL_PATH } from "./sim/route";
@@ -83,28 +83,46 @@ function XcodePanelView({
   const [view, setView] = useState<View>("activity");
   const [rescanning, setRescanning] = useState(false);
 
+  const refreshSeq = useRef(0);
   const refresh = useCallback(() => {
+    const seq = ++refreshSeq.current;
     void rpc
       .call("overview", { projectId, kind, limit: 100 })
       .then((result) => {
+        if (seq !== refreshSeq.current) return;
         setOverview(result as unknown as Overview);
         setFailed(false);
       })
       // With durable state on screen, keep it; with nothing, say the truth —
       // a swallowed failure used to render as a healthy "No Xcode activity
       // yet", which is the panel lying about the machine.
-      .catch(() => setFailed(true))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (seq !== refreshSeq.current) return;
+        setFailed(true);
+      })
+      .finally(() => {
+        if (seq === refreshSeq.current) setLoading(false);
+      });
   }, [rpc, projectId, kind]);
 
   useEffect(refresh, [refresh]);
 
-  // Plugin signals are ephemeral; reconcile whenever the socket comes back.
+  // Plugin signals are ephemeral; reconcile only on reconnect transitions.
+  const prevConnection = useRef(connection);
   useEffect(() => {
-    if (connection === "connected") refresh();
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected") refresh();
   }, [connection, refresh]);
 
-  useRealtime(XCODE_CHANNEL, refresh);
+  const onRealtime = useCallback(
+    (payload: unknown) => {
+      if (isLiveProgressPayload(payload)) return;
+      refresh();
+    },
+    [refresh],
+  );
+  useRealtime(XCODE_CHANNEL, onRealtime);
 
   const runs = overview?.runs ?? [];
   const activeCount = useMemo(() => runs.filter(isActive).length, [runs]);

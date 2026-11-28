@@ -84,11 +84,11 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
     <LivePanel
       state={live.state}
       devices={live.devices}
-      onStart={(device) => {
-        void live.start(device).catch((error: unknown) => {
+      onStart={(device) =>
+        live.start(device).catch((error: unknown) => {
           toast.error(error instanceof Error ? error.message : String(error));
-        });
-      }}
+        })
+      }
       onRefresh={live.refresh}
       onStall={live.reportStall}
       onAlive={live.reportAlive}

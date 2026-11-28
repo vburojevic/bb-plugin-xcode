@@ -637,19 +637,21 @@ export class HostBuilds {
   private async settle(
     record: BuildRecord,
     exit: { status: number; endedAt: number } | null,
+    knownProgress?: StreamProgress,
   ): Promise<BuildState> {
     this.slots.delete(record.buildId);
     // A wrapper whose gate timed out ran nothing; its 125 is not a build's.
     const unlaunched = exit !== null && (await exists(record.unlaunchedPath));
     const decoded =
       exit && !unlaunched ? decodeExitStatus(exit.status) : { exitCode: null, signal: null };
+    const progress = knownProgress ?? (await readProgress(record.streamPath));
     const state: BuildState = {
       buildId: record.buildId,
       status: exit && !unlaunched ? "exited" : "lost",
       exitCode: decoded.exitCode,
       signal: decoded.signal,
       endedAt: exit?.endedAt ?? null,
-      progress: toWire(await readProgress(record.streamPath)),
+      progress: toWire(progress),
       stderrTail: await readTail(record.stderrPath, STDERR_TAIL_BYTES),
       started: startedOf(record),
     };
@@ -806,7 +808,10 @@ export class HostBuilds {
           if (await this.confirmLost(record)) {
             exit = await this.readExit(record);
             if (!exit) {
-              await hooks.emitExited(await this.settle(record, null)).catch(() => undefined);
+              entry.progress = reader.flush(await reader.drain(entry.progress));
+              await hooks
+                .emitExited(await this.settle(record, null, entry.progress))
+                .catch(() => undefined);
               return;
             }
           }
@@ -816,7 +821,9 @@ export class HostBuilds {
           await delay(Math.min(400, pollMs * 2));
           entry.progress = reader.flush(await reader.drain(entry.progress));
           await emitIfChanged(true);
-          await hooks.emitExited(await this.settle(record, exit)).catch(() => undefined);
+          await hooks
+            .emitExited(await this.settle(record, exit, entry.progress))
+            .catch(() => undefined);
           return;
         }
         await delay(pollMs);
@@ -952,12 +959,12 @@ export class HostBuilds {
       return { status: "unavailable", reason: "xcresulttool was not found on this Mac." };
     }
     const query = this.deps.xcresult ?? xcresultJson;
-    const build = parseBuildResults(
-      await query(tool, ["get", "build-results", "--path", record.bundlePath]),
-    );
-    const summary = parseTestSummary(
-      await query(tool, ["get", "test-results", "summary", "--path", record.bundlePath]),
-    );
+    const [rawBuild, rawSummary] = await Promise.all([
+      query(tool, ["get", "build-results", "--path", record.bundlePath]),
+      query(tool, ["get", "test-results", "summary", "--path", record.bundlePath]),
+    ]);
+    const build = parseBuildResults(rawBuild);
+    const summary = parseTestSummary(rawSummary);
     if (!build && !summary) return { status: "unparseable" };
     const tests =
       summary && summary.total > 0

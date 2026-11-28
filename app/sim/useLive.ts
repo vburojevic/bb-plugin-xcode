@@ -12,7 +12,7 @@
  * blanking. A panel that flashes "No simulator is running" during a reconnect
  * has told the user something false.
  */
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useBbContext, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../src/sim/wire";
 import type { LiveStreamSample } from "../../src/sim/contract.js";
@@ -147,6 +147,19 @@ let stepChain: Promise<unknown> = Promise.resolve();
 const visibleReattach = new VisibleReattachGate();
 
 /**
+ * Re-attach a parked capture host only when a `LivePanel` is actually mounted
+ * and visible. Running this inside `useLive()` caused the Stills and Doctor
+ * tabs to wake the capture host every 15 seconds while nobody was watching Live.
+ */
+export function syncLiveVisibleReattach(
+  state: LiveState | null,
+  visible: boolean,
+  start: (udid: string) => void | Promise<unknown>,
+): void {
+  visibleReattach.update(state, visible, (udid) => Promise.resolve(start(udid)));
+}
+
+/**
  * Telemetry is diagnostic and lossy. The stream must never wait for its own
  * status report, and a plugin reload must not turn one missed sample into a
  * detached rejection in the renderer.
@@ -268,8 +281,11 @@ export function useLive(): LiveApi {
   // back to connected after the first. A laptop closed for an hour must not
   // wake showing a device that shut down while it slept.
   const connection = useRealtimeConnectionState();
+  const prevConnection = useRef(connection);
   useEffect(() => {
-    if (connection === "connected") refresh();
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected") refresh();
   }, [connection]);
 
   const start = useCallback(
@@ -280,11 +296,6 @@ export function useLive(): LiveApi {
     },
     [client],
   );
-
-  const visible = useDocumentVisible();
-  useEffect(() => {
-    visibleReattach.update(value.state, visible, start);
-  }, [value.state, visible, start]);
 
   const stop = useCallback(async () => {
     const next = await client.call("liveStop", {});
@@ -381,18 +392,4 @@ export function useLive(): LiveApi {
     () => ({ ...value, refresh, start, stop, shutdown, erase, input, stream, capture, reportStall, reportAlive }),
     [value, start, stop, shutdown, erase, input, stream, capture, reportStall, reportAlive],
   );
-}
-
-/** Visibility is the presence boundary: a hidden panel must neither stream nor reattach. */
-function useDocumentVisible(): boolean {
-  const [visible, setVisible] = useState(
-    () => typeof document === "undefined" || document.visibilityState === "visible",
-  );
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onChange = (): void => setVisible(document.visibilityState === "visible");
-    document.addEventListener("visibilitychange", onChange);
-    return () => document.removeEventListener("visibilitychange", onChange);
-  }, []);
-  return visible;
 }

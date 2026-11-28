@@ -218,8 +218,13 @@ export class HostWatch {
     }
     const listed = [...candidates].slice(0, MAX_BUNDLE_CANDIDATES);
     const finalized: string[] = [];
-    for (const bundle of listed) {
-      if (await isFinalized(bundle)) finalized.push(bundle);
+    const CONCURRENCY = 32;
+    for (let i = 0; i < listed.length; i += CONCURRENCY) {
+      const slice = listed.slice(i, i + CONCURRENCY);
+      const flags = await Promise.all(slice.map((bundle) => isFinalized(bundle)));
+      for (let j = 0; j < slice.length; j += 1) {
+        if (flags[j]) finalized.push(slice[j]!);
+      }
     }
     return { candidates: listed, finalized };
   }

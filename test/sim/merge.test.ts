@@ -7,7 +7,12 @@
  * cheap to assert and expensive to rediscover.
  */
 import { describe, expect, it } from "vitest";
-import { MIGRATIONS, V3_MIGRATIONS_START, V4_MIGRATIONS_START } from "../../src/store.js";
+import {
+  MIGRATIONS,
+  V3_MIGRATIONS_START,
+  V4_MIGRATIONS_START,
+  V5_MIGRATIONS_START,
+} from "../../src/store.js";
 import { MIGRATIONS as SIMULATOR_MIGRATIONS } from "../../src/sim/store.js";
 import { SETTINGS_DESCRIPTORS as SIMULATOR_SETTINGS } from "../../src/sim/settings.js";
 import { CLI_COMMANDS } from "../../src/cli.js";
@@ -37,7 +42,11 @@ describe("the two halves share one plugin", () => {
     expect(V4_MIGRATIONS_START).toBe(42);
     expect(MIGRATIONS[42]).toContain("CREATE TABLE IF NOT EXISTS root_v4");
     expect(MIGRATIONS[45]).toBe("ALTER TABLE root_v4 RENAME TO root");
-    expect(MIGRATIONS).toHaveLength(46);
+    expect(V5_MIGRATIONS_START).toBe(46);
+    expect(MIGRATIONS[46]).toContain("test_case_run_status_idx");
+    expect(MIGRATIONS[47]).toContain("seen_artifact_seen_at_idx");
+    expect(MIGRATIONS[48]).toContain("run_project_started_idx");
+    expect(MIGRATIONS).toHaveLength(49);
   });
 
   it("keeps every migration to a single statement", () => {

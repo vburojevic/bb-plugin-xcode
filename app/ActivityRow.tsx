@@ -248,7 +248,7 @@ export function XcodeActivityRow({
               : "pointer-events-none grid-rows-[0fr] opacity-0",
           )}
         >
-          <div className="overflow-hidden bg-popover">{children}</div>
+          <div className="overflow-hidden bg-popover">{expanded ? children : null}</div>
         </section>
       ) : null}
     </>

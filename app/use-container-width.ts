@@ -7,7 +7,10 @@
  * pane to zero pixels inside the sidebar. One ResizeObserver on the panel's
  * root answers the question the layout is actually asking.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export function useContainerWide<T extends HTMLElement>(
   threshold: number,
@@ -15,9 +18,11 @@ export function useContainerWide<T extends HTMLElement>(
   const ref = useRef<T | null>(null);
   const [wide, setWide] = useState(false);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const node = ref.current;
-    if (node === null || typeof ResizeObserver === "undefined") return;
+    if (node === null) return;
+    setWide(node.getBoundingClientRect().width >= threshold);
+    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? 0;
       setWide(width >= threshold);

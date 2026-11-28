@@ -92,11 +92,22 @@ export class DerivedDataActions implements XcodeActionSource {
     }
     const roots = [...new Set([...this.roots, ...extraRoots])];
     const actions: XcodeAction[] = [];
-    for (const root of roots) {
-      const test = await testInProgress(root, now);
-      if (test) actions.push(test);
-      const build = await buildInProgress(root, now);
-      if (build) actions.push(build);
+    const CONCURRENCY = 8;
+    for (let i = 0; i < roots.length; i += CONCURRENCY) {
+      const slice = roots.slice(i, i + CONCURRENCY);
+      const batch = await Promise.all(
+        slice.map(async (root) => {
+          const [test, build] = await Promise.all([
+            testInProgress(root, now),
+            buildInProgress(root, now),
+          ]);
+          return [test, build] as const;
+        }),
+      );
+      for (const [test, build] of batch) {
+        if (test) actions.push(test);
+        if (build) actions.push(build);
+      }
     }
     return actions.sort((a, b) => b.startedAt - a.startedAt);
   }
