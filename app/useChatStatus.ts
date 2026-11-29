@@ -130,14 +130,16 @@ export function useChatStatus(
 /**
  * Re-render once a second while `active`, so a live row's elapsed time — which
  * is derived from `Date.now()`, not from the server — actually advances.
+ * When `enabled` is false (hidden or empty banner), no timer is registered.
  */
-export function useLiveTick(active: boolean): void {
+export function useLiveTick(active: boolean, enabled = true): void {
   const [, setTick] = useState(0);
   useEffect(() => {
+    if (!enabled) return;
     // Slow when idle rather than off: the settled card's "2m ago" tail is
     // rendered from the same clock, and without any tick it froze at
     // whatever it said when the build finished.
     const timer = setInterval(() => setTick((n) => n + 1), active ? 1000 : 60_000);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [active, enabled]);
 }

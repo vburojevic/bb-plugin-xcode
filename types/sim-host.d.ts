@@ -21,6 +21,7 @@ declare module "*/sim-host.mjs" {
   export function isAllowed(method: string, path: string): boolean;
   export function isWebSocketAllowed(path: string): boolean;
   export function isStreamRoute(path: string): boolean;
+  export function loopbackStreamOrigin(origin: unknown): string | null;
   export function authorize(args: {
     path: string;
     header: unknown;

@@ -105,6 +105,31 @@ export function isStreamRoute(path) {
   return STREAM_ONLY.test(path);
 }
 
+/**
+ * Return `origin` iff it is a strict `http:` loopback origin (`127.0.0.1`,
+ * `localhost`, or `[::1]`) with no path, credentials, or non-origin suffix.
+ *
+ * Used strictly on already-authorized pixel stream routes (`stream.avcc` and
+ * `stream.mjpeg`) so a local HTTP bb panel's `fetch()` can stream directly from
+ * this ephemeral loopback port without routing video frames through the bb
+ * server. Remote/HTTPS origins never match and receive no CORS header.
+ */
+export function loopbackStreamOrigin(origin) {
+  if (typeof origin !== "string" || origin === "") return null;
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" || parsed.origin !== origin) return null;
+  if (parsed.username !== "" || parsed.password !== "") return null;
+  if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost" && parsed.hostname !== "[::1]") {
+    return null;
+  }
+  return origin;
+}
+
 function streamDevice(path) {
   return PIXEL_ROUTE.exec(path)?.[1] ?? null;
 }
@@ -551,6 +576,12 @@ export function createFilteredServer(
       res.once("close", release);
       res.once("finish", release);
       res.once("error", release);
+
+      const corsOrigin = loopbackStreamOrigin(req.headers.origin);
+      if (corsOrigin !== null) {
+        res.setHeader("Access-Control-Allow-Origin", corsOrigin);
+        res.setHeader("Vary", "Origin");
+      }
 
       if (pixel[2] === "avcc") {
         try {

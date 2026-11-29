@@ -116,6 +116,7 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
 
 import { RunDetailPanel } from "../app/RunDetailPanel";
 import { Trends } from "../app/Trends";
+import { useLiveTick } from "../app/useChatStatus";
 import { isSafeLineNumber, isSafePosixHostPath } from "../app/format";
 import { ActivityBanner as SimulatorBanner } from "../app/sim/ActivityBanner";
 import { DiffTile } from "../app/sim/DiffTile";
@@ -802,5 +803,28 @@ describe("Trends chart theme fallbacks", () => {
     const fills = barPaths.map((el) => el.getAttribute("fill") ?? "");
     expect(fills.some((f) => f.includes("var(--success"))).toBe(true);
     expect(fills.some((f) => f.includes("var(--destructive)"))).toBe(true);
+  });
+});
+
+describe("useLiveTick timer gating", () => {
+  it("registers no interval when disabled, 60s when idle-visible, and 1s when active", () => {
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    function TickHarness({ active, enabled }: { active: boolean; enabled: boolean }) {
+      useLiveTick(active, enabled);
+      return null;
+    }
+
+    const { rerender, unmount } = render(<TickHarness active={false} enabled={false} />);
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+
+    rerender(<TickHarness active={false} enabled={true} />);
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 60_000);
+
+    setIntervalSpy.mockClear();
+    rerender(<TickHarness active={true} enabled={true} />);
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 1_000);
+
+    unmount();
+    setIntervalSpy.mockRestore();
   });
 });

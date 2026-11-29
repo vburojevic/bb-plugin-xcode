@@ -101,9 +101,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     },
     showThreadActivity: {
       type: "boolean",
-      label: "Show build activity in threads",
+      label: "Show thread activity banners",
       description:
-        "Live builds appear as rows above the composer while they run. Tracking continues either way; this only decides whether threads show it.",
+        "Show live builds, verdicts, and sidebar thread status badges in threads. Tracking continues either way; turn this off to hide thread build banners.",
       default: true,
     },
     extraRoots: {

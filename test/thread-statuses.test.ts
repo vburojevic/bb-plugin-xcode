@@ -190,6 +190,70 @@ describe("threadStatuses batched RPC", () => {
     expect(statuses.t4).toMatchObject({ runId: "r4_scoped", status: "running" });
     expect(statuses.t_empty).toBeUndefined();
   });
+
+  it("returns empty statuses when showThreadActivity is turned off", () => {
+    const store = makeStore();
+    const engine = new Engine(store, {
+      projectFor: () => null,
+      threadFor: () => null,
+      log: () => undefined,
+    });
+    const collector = new Collector(
+      {
+        store,
+        engine,
+        listProjects: async () => [],
+        log: { debug: () => undefined, warn: () => undefined },
+        dataDir: "/tmp",
+      },
+      { scanProjects: false, extraRoots: [] },
+    );
+    const scopeSync = new ScopeSync({
+      store,
+      getThread: async () => ({ environmentId: null }),
+      getEnvironment: async () => ({}),
+      serverHostId: async () => null,
+      log: () => undefined,
+      isDisposed: () => false,
+      onChanged: () => undefined,
+    });
+    let enabled = true;
+    const handlers = createRpcHandlers({
+      store,
+      collector,
+      dto: new DtoMapper(store, engine, collector),
+      scopeSync,
+      dataDir: "/tmp",
+      dismissedRuns: new Set(),
+      persistDismissedRuns: async () => undefined,
+      shimInstalledCached: () => false,
+      rescan: () => undefined,
+      publishSoon: () => undefined,
+      detach: () => undefined,
+      showThreadActivity: () => enabled,
+    });
+
+    store.insertRun(
+      makeRun({
+        id: "r_live",
+        threadId: "t1",
+        status: "running",
+        statusRank: 0,
+        startedAt: 200,
+        endedAt: null,
+      }),
+    );
+
+    expect(handlers.threadStatuses({ threadIds: ["t1"] }).statuses.t1).toMatchObject({
+      runId: "r_live",
+      status: "running",
+    });
+    expect(handlers.chatStatus({ threadId: "t1", runId: null }).showActivity).toBe(true);
+
+    enabled = false;
+    expect(handlers.threadStatuses({ threadIds: ["t1"] })).toEqual({ statuses: {} });
+    expect(handlers.chatStatus({ threadId: "t1", runId: null }).showActivity).toBe(false);
+  });
 });
 
 describe("ScopeSync host and environment invalidation", () => {

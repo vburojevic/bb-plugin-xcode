@@ -805,3 +805,73 @@ describe("the stream capability", () => {
     expect(Buffer.from(await stopRes.arrayBuffer())).toEqual(mp4Bytes);
   });
 });
+
+describe("loopback CORS for direct pixel streams", () => {
+  it("grants Access-Control-Allow-Origin only to strict http loopback origins on authorized pixel streams", async () => {
+    const streamKey = "k".repeat(43);
+    const capability = deriveStreamCapability(streamKey, UDID);
+    const harness = await start(SECRET, streamKey, (res, req) => {
+      if (req.url?.includes("/stream.avcc")) {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.write(v1Frame(1, AVCC_DESCRIPTION));
+        return;
+      }
+      if (req.url?.includes("/stream.mjpeg")) {
+        res.writeHead(200, { "Content-Type": "multipart/x-mixed-replace; boundary=frame" });
+        res.end("--frame\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xd9\r\n");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    // Authorized loopback origin on stream.avcc and stream.mjpeg gets exact origin + Vary.
+    for (const origin of ["http://127.0.0.1:38886", "http://localhost:38886", "http://[::1]:38886"]) {
+      const avcc = await fetch(`${harness.base}/helper/${UDID}/stream.avcc?k=${capability}`, {
+        headers: { Origin: origin },
+      });
+      expect(avcc.status).toBe(200);
+      expect(avcc.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(avcc.headers.get("vary")).toBe("Origin");
+      await avcc.body?.cancel();
+
+      const mjpeg = await fetch(`${harness.base}/helper/${UDID}/stream.mjpeg?k=${capability}`, {
+        headers: { Origin: origin },
+      });
+      expect(mjpeg.status).toBe(200);
+      expect(mjpeg.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(mjpeg.headers.get("vary")).toBe("Origin");
+      await mjpeg.body?.cancel();
+    }
+
+    // Remote or HTTPS origins never receive CORS headers, even with a valid capability.
+    for (const origin of [
+      "https://127.0.0.1:38886",
+      "https://evil.example",
+      "http://evil.example:38886",
+      "http://127.0.0.1.evil.example:38886",
+      "null",
+    ]) {
+      const res = await fetch(`${harness.base}/helper/${UDID}/stream.mjpeg?k=${capability}`, {
+        headers: { Origin: origin },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      await res.body?.cancel();
+    }
+
+    // Unauthenticated pixel requests never receive CORS headers.
+    const unauth = await fetch(`${harness.base}/helper/${UDID}/stream.avcc`, {
+      headers: { Origin: "http://127.0.0.1:38886" },
+    });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Non-pixel routes never receive CORS headers even with the master secret.
+    const ax = await fetch(`${harness.base}/helper/${UDID}/ax`, {
+      headers: { [SECRET_HEADER]: SECRET, Origin: "http://127.0.0.1:38886" },
+    });
+    expect(ax.status).toBe(200);
+    expect(ax.headers.get("access-control-allow-origin")).toBeNull();
+  });
+});
