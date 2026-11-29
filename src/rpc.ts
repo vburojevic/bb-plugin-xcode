@@ -290,7 +290,7 @@ export function createRpcHandlers(deps: RpcDeps) {
           startedAt: number;
         }
       > = {};
-      if (unique.length === 0) return { statuses };
+      if (!deps.showThreadActivity() || unique.length === 0) return { statuses };
 
       const summaryOf = (run: Run) => ({
         runId: run.id,

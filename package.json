@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-xcode",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Track Xcode builds and tests with zero configuration, and stream/drive iOS simulators with touch input and SwiftUI preview diffs in bb.",
   "type": "module",
   "engines": {

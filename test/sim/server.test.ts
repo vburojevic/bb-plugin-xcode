@@ -762,6 +762,23 @@ describe("the gear menu's allowlist, at the RPC boundary", () => {
     })) as { options: Array<{ key: string; value: boolean }> };
     expect(result.options.find((option) => option.key === "showDeviceChrome")?.value).toBe(true);
   });
+
+  it("publishes realtime updates immediately when postChangedPreviews or showDeviceChrome changes", async () => {
+    const harness = await load();
+    harness.signals.length = 0;
+
+    await harness.setSettings({ postChangedPreviews: false });
+    await harness.setSettings({ showDeviceChrome: true });
+
+    // Publish is coalesced onto PUBLISH_FLOOR_MS (300ms) in src/sim/wire.ts.
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    const kinds = harness.signals
+      .filter((entry) => entry.channel === "simulator-changed")
+      .map((entry) => (entry.payload as { kind?: string })?.kind);
+    expect(kinds).toContain("look");
+    expect(kinds).toContain("live");
+  });
 });
 
 describe("the service", () => {

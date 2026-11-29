@@ -240,6 +240,8 @@ Two separate budgets, because they are two very different things.
 
 | Setting | Default | What it holds |
 |---|---|---|
+| Show thread activity banners | On | Live builds, verdicts, and sidebar thread status badges in threads (also toggleable from the panel gear menu) |
+| Show preview result banners in threads | On | Banner above the composer when a SwiftUI preview render finishes (also toggleable from the panel gear menu) |
 | Keep history for | 30 days | Run rows, issues, per-test results (kilobytes) |
 | Keep result bundles for | 2 days | `.xcresult` directory trees (hundreds of MB each) |
 | Result bundle disk budget | 5 GB | Hard ceiling; oldest bundles evicted first |

@@ -29,8 +29,8 @@ interface UiOptionSpec {
 const SPECS: readonly UiOptionSpec[] = [
   {
     key: "showThreadActivity",
-    label: "Build activity in threads",
-    detail: "Live builds as rows above the composer.",
+    label: "Thread activity banners",
+    detail: "Live builds, verdicts, and sidebar status badges.",
     defaultValue: true,
   },
   {

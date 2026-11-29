@@ -290,6 +290,12 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       detection.clear();
       scopeCache.clear();
       publish("look");
+    } else if (previous.postChangedPreviews !== settings.postChangedPreviews) {
+      // A toggled preview banner must update open threads immediately without reload.
+      publish("look");
+    }
+    if (previous.showDeviceChrome !== settings.showDeviceChrome) {
+      publish("live");
     }
   });
 

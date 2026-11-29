@@ -152,7 +152,9 @@ The child wrapper:
   denies `/exec`, `/exec-ws`, and DevTools routes;
 - accepts the master capability only in a private request header;
 - derives a device-bound HMAC query capability for image URLs that opens only
-  that UDID's MJPEG/AVCC streams;
+  that UDID's MJPEG/AVCC streams, and reflects `Access-Control-Allow-Origin`
+  only for strict `http:` loopback origins (`127.0.0.1`, `localhost`, `[::1]`)
+  on already-authorized pixel stream responses;
 - keeps AVCC sharing and its random loopback key inside the raw child, with the
   private header accepted only by the exact allowlisted AVCC route;
 - caps all external pixel responses, across direct/proxied callers and both

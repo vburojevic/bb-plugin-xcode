@@ -120,8 +120,8 @@ export const SETTINGS_DESCRIPTORS = {
   },
   postChangedPreviews: {
     type: "boolean",
-    label: "Offer changed previews to the thread",
-    description: "Show a banner above the composer when a preview render finishes in this thread.",
+    label: "Show preview result banners in threads",
+    description: "Show a banner above the composer when a SwiftUI preview render finishes in this thread.",
     default: DEFAULTS.postChangedPreviews,
   },
 } as const;

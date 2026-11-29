@@ -10,7 +10,7 @@
  * is the test that says so before a release does.
  *
  * Skipped when `dist/` is absent, so `npm test` works on a clean checkout;
- * CI runs `npm run build` first.
+ * run `npm run build` locally before `npm test` to exercise the bundle checks.
  */
 import { describe, expect, it } from "vitest";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
