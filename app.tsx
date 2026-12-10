@@ -81,7 +81,7 @@ export default definePluginApp((app) => {
     title: "Toggle Simulator side panel",
     isAvailable: (context) => context.threadId !== null,
     run: (context) => {
-      context.experimental_panel.toggleTab({ tab: SIMULATOR_TAB });
+      context.panel.toggleTab({ tab: SIMULATOR_TAB });
     },
   });
 
@@ -90,7 +90,7 @@ export default definePluginApp((app) => {
     title: "Open Simulator for this thread",
     isAvailable: (context) => context.threadId !== null,
     run: (context) => {
-      context.experimental_panel.openTab({ tab: SIMULATOR_TAB });
+      context.panel.openTab({ tab: SIMULATOR_TAB });
     },
   });
 
