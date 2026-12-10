@@ -14,7 +14,7 @@ Track every Xcode build and test run on your Mac with zero per-project setup, an
 
 ## Requirements and limits
 
-- Requires bb 0.50 or later and macOS with Xcode command-line tools for local build tracking, simulator streaming, MP4 recording, and Stills. Live mirroring is tested on Apple silicon.
+- Requires bb 0.51 or later and macOS with Xcode command-line tools for local build tracking, simulator streaming, MP4 recording, and Stills. Live mirroring is tested on Apple silicon.
 - Plain `xcodebuild` commands only produce real pass/fail verdicts when a result bundle is written. Run `bb xcode shim install` once to add `-resultBundlePath` automatically to shell builds.
 - Simulator streaming stays loopback-only inside bb's authenticated UI. No public viewer port is opened.
 - Read the [security model](https://github.com/vburojevic/bb-plugin-xcode/blob/main/SECURITY.md) and [README](https://github.com/vburojevic/bb-plugin-xcode/blob/main/README.md) for architecture and retention budgets.
