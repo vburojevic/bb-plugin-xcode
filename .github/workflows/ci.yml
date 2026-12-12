@@ -1,37 +1,77 @@
+# Lint, typecheck, test and build every push to main and every pull request, on
+# GitHub's free ubuntu-latest runner for public repos. No secrets. The bb CLI comes
+# from bb-app, bb's public npm package, so the runner builds the plugin with
+# `bb plugin build` just as bb does when it installs it.
+# Ubuntu, deliberately: the suite is pure parsing and an in-memory SQLite, with
+# every `ps`/`xcrun`/`xcresulttool` call injected as fixture text. It must stay
+# that way, and a Linux runner is what proves it still is.
 name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
-# A push that lands while an older run of the same ref is still going makes
-# that run's verdict irrelevant; cancel it rather than pay for both.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # bb-app version that provides `bb plugin build`; latest is what people install.
+  BB_APP_VERSION: latest
+
 jobs:
   check:
-    # ubuntu, deliberately: the suite is pure parsing and an in-memory SQLite,
-    # with every `ps`/`xcrun`/`xcresulttool` call injected as fixture text. It
-    # must stay that way, and a Linux runner is what proves it still is.
+    name: Check (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        node-version: ["22", "24"]
+        node: ["22", "24"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm test
+      - name: Install
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Install the bb CLI
+        run: npm install --global "bb-app@${BB_APP_VERSION}" --ignore-scripts --no-audit --no-fund && bb --version
+      - name: Build the plugin
+        run: bb plugin build .
+
+  # bb installs a plugin from git without devDependencies, then builds it.
+  # This job does the same from the tracked files only, so a runtime import
+  # of a devDependency (or of an untracked file) fails here, not for users.
+  production-install:
+    name: Production install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Export the tracked files
+        run: |
+          mkdir -p "$RUNNER_TEMP/plugin"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/plugin"
+      - name: Install runtime dependencies only
+        working-directory: ${{ runner.temp }}/plugin
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Install the bb CLI
+        run: npm install --global "bb-app@${BB_APP_VERSION}" --ignore-scripts --no-audit --no-fund && bb --version
+      - name: Build the plugin
+        working-directory: ${{ runner.temp }}/plugin
+        run: bb plugin build .
