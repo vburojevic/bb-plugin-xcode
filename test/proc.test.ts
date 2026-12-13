@@ -61,6 +61,81 @@ describe("argv0", () => {
   it("falls back to the first token for unknown binaries", () => {
     expect(argv0("/usr/bin/node script.js")).toBe("/usr/bin/node");
   });
+
+  /**
+   * The quadratic version `argv0` replaced, kept as the oracle: the rewrite
+   * must give the same answer for every argv, only faster.
+   */
+  const reference = (args: string): string => {
+    const first = args.split(" ")[0] ?? args;
+    if (!args.startsWith("/")) return first;
+    const base = (path: string) => {
+      const trimmed = path.endsWith("/") ? path.slice(0, -1) : path;
+      const index = trimmed.lastIndexOf("/");
+      return index === -1 ? trimmed : trimmed.slice(index + 1);
+    };
+    // Every toolchain name the corpus uses, the longest one included.
+    const known = new Set(["xcodebuild", "swift-frontend", "clang", "clang++", "ld", "XCBBuildService", "SWBBuildService", "swift-plugin-server"]);
+    let index = args.indexOf(" ");
+    const candidates: string[] = [];
+    while (index !== -1) {
+      candidates.push(args.slice(0, index));
+      index = args.indexOf(" ", index + 1);
+    }
+    candidates.push(args);
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const candidate = candidates[i]!;
+      if (known.has(base(candidate))) return candidate;
+      if (/\.app\/Contents\/MacOS\/Xcode$/.test(candidate) && !candidate.includes(" /")) {
+        return candidate;
+      }
+    }
+    return first;
+  };
+
+  it("answers exactly as the slice-every-prefix version did", () => {
+    const app = "/Applications/Xcode 26.app/Contents";
+    const corpus = [
+      "",
+      "/",
+      "//",
+      " /usr/bin/clang",
+      "node /usr/bin/xcodebuild",
+      "/usr/bin/xcodebuild",
+      "/usr/bin/xcodebuild/",
+      "/usr/bin/xcodebuild/ -list",
+      "/usr/bin/ld",
+      "/opt/ld -o /x/ld",
+      "/tmp/a very long dir name/that is not a toolchain/bin/tool -x",
+      `${app}/Developer/usr/bin/xcodebuild -scheme A build`,
+      `${app}/Developer/usr/bin/xcodebuild -scheme A /tmp/my clang`,
+      `${app}/MacOS/Xcode -NSDocumentRevisionsDebugMode YES`,
+      `${app}/MacOS/Xcode`,
+      `/usr/bin/open ${app}/MacOS/Xcode`,
+      `/usr/bin/open /Applications/Xcode.app/Contents/MacOS/Xcode`,
+      "/Applications/Xcode.app/Contents/MacOS/Xcode -psn_0 /tmp/Xcode.app/Contents/MacOS/Xcode",
+      "/x/Xcode.app/Contents/MacOS/Xcode /y/Xcode.app/Contents/MacOS/Xcode",
+      "/usr/lib/SWBBuildService.bundle/Contents/MacOS/SWBBuildService",
+      `/Applications/Google Chrome.app/Contents/Frameworks/Helper --type=renderer ${"--flag=/a/b/c ".repeat(50)}`,
+      `/usr/bin/swift-frontend -frontend -c ${"/src/File.swift ".repeat(30)}-primary-file /src/A.swift`,
+      "/usr/bin/xcodebuildx -scheme A",
+      "/usr/bin/aclang -c",
+      "/usr/bin/clang++",
+      "/usr/bin/swift-plugin-server --plugin-path /x",
+      "/usr/bin/xswift-plugin-server --plugin-path /x",
+      "/usr/bin/swift-plugin-server/ --plugin-path /x",
+    ];
+    for (const args of corpus) expect(argv0(args), args).toBe(reference(args));
+  });
+
+  it("stays linear in argv length", () => {
+    // Electron and browser helpers carry kilobytes of flags. Every probe tick
+    // parses every process on the Mac, so this must not be quadratic.
+    const args = `/Applications/Huge.app/Contents/MacOS/Helper ${"--enable-feature=/some/path/value ".repeat(20_000)}`;
+    const startedAt = performance.now();
+    expect(argv0(args)).toBe("/Applications/Huge.app/Contents/MacOS/Helper");
+    expect(performance.now() - startedAt).toBeLessThan(250);
+  });
 });
 
 describe("extractDerivedRoot", () => {
