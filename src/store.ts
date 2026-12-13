@@ -1375,16 +1375,25 @@ export class Store {
       avgDurationMs: row.avg_duration === null ? null : Math.round(row.avg_duration),
     }));
 
+    // Only a test that failed in the window can be flaky, and failures are a
+    // sliver of the table (1.3k of 190k rows on a real month). Aggregating
+    // just those names, through `test_case_name_idx`, gives the same rows as
+    // grouping every test in the window — which held the shared event loop
+    // for ~3s whenever the Trends tab opened.
+    const projectRunClause = projectId ? "AND r.project_id = ?" : "";
     const flakyTests = this.sql(
       `SELECT t.name AS name, t.suite AS suite,
               SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) AS failures,
               COUNT(*) AS runs
          FROM test_case t JOIN run r ON r.id = t.run_id
-        WHERE r.started_at >= ? ${projectId ? "AND r.project_id = ?" : ""}
+        WHERE r.started_at >= ? ${projectRunClause}
+          AND t.name IN (
+            SELECT f.name FROM test_case f JOIN run r ON r.id = f.run_id
+             WHERE f.status = 'failed' AND r.started_at >= ? ${projectRunClause})
         GROUP BY t.name, t.suite
        HAVING failures > 0 AND runs > failures
         ORDER BY failures DESC LIMIT 20`,
-    ).all(...params) as Array<{
+    ).all(...params, ...params) as Array<{
       name: string;
       suite: string | null;
       failures: number;
