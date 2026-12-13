@@ -40,10 +40,12 @@ import { PANEL_PATH } from "./app/sim/route";
  * The nav panel body and the thread's simulator tab load from their own
  * chunks. They are most of the UI code (history, trends, run detail, the live
  * stream and its controls) and most sessions never open them, while every bb
- * window evaluates the startup bundle. bb fetches lazy chunks once startup
- * settles, so either surface still renders in its first frame.
+ * window evaluates the startup bundle. bb preloads lazy chunks once startup
+ * settles, so by the time either surface opens its chunk is usually there.
  */
-const PanelRoot = experimental_lazy(() => import("./app/PanelRoot"));
+const PanelRoot = experimental_lazy(() =>
+  import("./app/PanelRoot").then((module) => ({ default: module.PanelRoot })),
+);
 const ThreadSimulator = experimental_lazy(() =>
   import("./app/sim/ThreadSimulator").then((module) => ({ default: module.ThreadSimulator })),
 );

@@ -22,5 +22,3 @@ export function PanelRoot({ subPath = "" }: { subPath?: string }) {
   if (tab === "builds") return <XcodePanel subPath={subPath} />;
   return <SimulatorsPanel subPath={subPath} />;
 }
-
-export default PanelRoot;

@@ -850,11 +850,15 @@ export class Store {
    * over `thread_id IN (...)` read every run of every visible thread, and the
    * sidebar asks after every change.
    */
-  listLatestRunsByThreads(threadIds: readonly string[], perThread = 5): Run[] {
+  listLatestRunsByThreads(
+    threadIds: readonly string[],
+    perThread = 5,
+    unresolved: readonly Run[] = this.listUnresolved(),
+  ): Run[] {
     const unique = [...new Set(threadIds.filter((id) => id.length > 0))].slice(0, 200);
     if (unique.length === 0 || perThread < 1) return [];
     const open = new Map<string, Run[]>();
-    for (const run of this.listUnresolved()) {
+    for (const run of unresolved) {
       if (!run.threadId || run.kind === "package" || run.kind === "index") continue;
       const list = open.get(run.threadId);
       if (list) list.push(run);
@@ -1090,12 +1094,12 @@ export class Store {
   }
 
   /**
-   * How many DerivedData roots one machine has. The panel shows the number on
+   * How many DerivedData roots this machine has. The panel shows the number on
    * every refresh; reading every row to take `.length` mapped over a thousand
    * of them each time.
    */
-  countRoots(hostId: string | null = null): number {
-    const row = this.sql(`SELECT COUNT(*) AS n FROM root WHERE host_id = ?`).get(hostId ?? "") as
+  countRoots(): number {
+    const row = this.sql(`SELECT COUNT(*) AS n FROM root WHERE host_id = ''`).get() as
       | { n: number }
       | undefined;
     return row?.n ?? 0;
