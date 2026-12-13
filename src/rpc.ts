@@ -130,7 +130,7 @@ export function createRpcHandlers(deps: RpcDeps) {
         runs: runs.map((run) => dto.toDto(run)),
         total: store.countRuns(query),
         projects: [...unique.values()],
-        rootCount: store.listRoots().length,
+        rootCount: store.countRoots(),
         lastScanAt: deps.collector.getLastScanAt(),
         // Sync cache only. Awaiting the resolve here spawned a cold `xcrun
         // --find` inside the RPC handler — the measured 1.69s overview right
@@ -362,7 +362,7 @@ export function createRpcHandlers(deps: RpcDeps) {
       // bundle plus a sync JSON.parse of tens of MB — far too slow to hold an
       // RPC handler (and the shared event loop) open for.
       deps.rescan();
-      return { ok: true, rootCount: store.listRoots().length };
+      return { ok: true, rootCount: store.countRoots() };
     },
   };
 }

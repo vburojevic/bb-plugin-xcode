@@ -1089,6 +1089,18 @@ export class Store {
     return !existed;
   }
 
+  /**
+   * How many DerivedData roots one machine has. The panel shows the number on
+   * every refresh; reading every row to take `.length` mapped over a thousand
+   * of them each time.
+   */
+  countRoots(hostId: string | null = null): number {
+    const row = this.sql(`SELECT COUNT(*) AS n FROM root WHERE host_id = ?`).get(hostId ?? "") as
+      | { n: number }
+      | undefined;
+    return row?.n ?? 0;
+  }
+
   /** One machine's DerivedData roots, most recently seen first. */
   listRoots(hostId: string | null = null): Array<{
     path: string;
