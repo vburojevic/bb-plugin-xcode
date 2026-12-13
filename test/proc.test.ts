@@ -86,7 +86,7 @@ describe("argv0", () => {
     for (let i = candidates.length - 1; i >= 0; i--) {
       const candidate = candidates[i]!;
       if (known.has(base(candidate))) return candidate;
-      if (/\.app\/Contents\/MacOS\/Xcode$/.test(candidate) && !candidate.includes(" /")) {
+      if (candidate.endsWith(".app/Contents/MacOS/Xcode") && !candidate.includes(" /")) {
         return candidate;
       }
     }
