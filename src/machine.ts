@@ -36,6 +36,17 @@ import { parseBuildResults, parseTestNodes, parseTestSummary } from "./xcresult"
 /** Xcode's plist is normally KB; this prevents a corrupt root from exhausting memory. */
 export const MAX_LOG_MANIFEST_BYTES = 32 * 1024 * 1024;
 
+/**
+ * How long a DerivedData root found deleted is left out of sweeps.
+ *
+ * Roots are kept for the whole history window, and most are build folders of
+ * worktrees long since removed: on a real Mac, 1,163 of 1,515. Each one still
+ * cost two manifest stats, a workspace read and a Test-logs listing on every
+ * 30-second sweep, ~3.9s of threadpool I/O a sweep. A gone root is checked
+ * again after this, or as soon as a live build names it.
+ */
+export const MISSING_ROOT_RECHECK_MS = 10 * 60_000;
+
 export interface DiscoveredRoot {
   path: string;
   via: "default" | "manual" | "project-scan";
@@ -118,6 +129,8 @@ export interface MachineIO {
 export class LocalMachine implements MachineIO {
   private readonly workspaces = new Map<string, string | null>();
   private readonly observer: ProcessObserver;
+  /** Roots whose directory was gone, to when they are next looked at. */
+  private readonly missingRoots = new Map<string, number>();
 
   constructor(
     private readonly deps: {
@@ -127,13 +140,40 @@ export class LocalMachine implements MachineIO {
       observer?: ProcessObserver;
       /** Oldest manifest entry worth folding (matches retention cutoff). */
       notBefore?: () => number | null;
+      now?: () => number;
     },
   ) {
     this.observer = deps.observer ?? new ProcessObserver();
   }
 
-  snapshot(now: number, signal?: AbortSignal): Promise<LiveActivity[] | null> {
-    return this.observer.snapshot(now, signal);
+  async snapshot(now: number, signal?: AbortSignal): Promise<LiveActivity[] | null> {
+    const activities = await this.observer.snapshot(now, signal);
+    // A build writing into a root brings it back into the sweep at once.
+    if (activities !== null && this.missingRoots.size > 0) {
+      for (const activity of activities) {
+        for (const root of activity.roots) this.missingRoots.delete(root);
+      }
+    }
+    return activities;
+  }
+
+  /** Whether a root was found deleted recently enough to leave it out. */
+  private isMissing(root: string): boolean {
+    const recheckAt = this.missingRoots.get(root);
+    if (recheckAt === undefined) return false;
+    if ((this.deps.now ?? Date.now)() < recheckAt) return true;
+    this.missingRoots.delete(root);
+    return false;
+  }
+
+  /** Remember a root whose directory is gone; false when it is there. */
+  private async noteIfMissing(root: string): Promise<boolean> {
+    const gone = await stat(root).then(
+      () => false,
+      (error: NodeJS.ErrnoException) => error?.code === "ENOENT" || error?.code === "ENOTDIR",
+    );
+    if (gone) this.missingRoots.set(root, (this.deps.now ?? Date.now)() + MISSING_ROOT_RECHECK_MS);
+    return gone;
   }
 
   services(): readonly ServicePresence[] | null {
@@ -169,6 +209,9 @@ export class LocalMachine implements MachineIO {
     const out: RootManifests[] = [];
     for (const { path: root, ifModifiedSince } of roots) {
       if (signal?.aborted) break;
+      // Left out of the answer, which means "not read": nothing is folded or
+      // forgotten for it.
+      if (this.isMissing(root)) continue;
       const files: Array<{ kind: "build" | "test"; path: string; mtimeMs: number }> = [];
       for (const domain of LOG_DOMAINS) {
         const manifestPath = join(root, "Logs", domain.dir, "LogStoreManifest.plist");
@@ -177,6 +220,7 @@ export class LocalMachine implements MachineIO {
           files.push({ kind: domain.kind, path: manifestPath, mtimeMs: info.mtimeMs });
         }
       }
+      if (files.length === 0 && (await this.noteIfMissing(root))) continue;
       const workspace = await this.workspaceOf(root);
       const newest = Math.max(0, ...files.map((file) => file.mtimeMs));
       if (ifModifiedSince !== null && files.length > 0 && newest <= ifModifiedSince) {
@@ -210,6 +254,7 @@ export class LocalMachine implements MachineIO {
     const candidates = new Set<string>(await listShimBundles(this.deps.dataDir));
     for (const path of claimed) candidates.add(path);
     for (const root of roots) {
+      if (this.isMissing(root)) continue;
       for (const bundle of await findTestResultBundles(root)) candidates.add(bundle);
     }
     const list = [...candidates];

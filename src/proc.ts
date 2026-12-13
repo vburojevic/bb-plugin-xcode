@@ -308,25 +308,82 @@ export function parsePsOutput(
  * the first token.
  */
 export function argv0(args: string): string {
-  const first = args.split(" ")[0] ?? args;
+  const firstSpace = args.indexOf(" ");
+  const first = firstSpace === -1 ? args : args.slice(0, firstSpace);
   if (!args.startsWith("/")) return first;
   // Walk candidate split points, longest first, and accept one whose basename
   // is a binary we recognize. This rescues "/Applications/Xcode 26.app/...".
-  let index = args.indexOf(" ");
-  const candidates: string[] = [];
-  while (index !== -1) {
-    candidates.push(args.slice(0, index));
-    index = args.indexOf(" ", index + 1);
-  }
-  candidates.push(args);
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const candidate = candidates[i]!;
-    if (TOOLCHAIN_BINARIES.has(basename(candidate))) return candidate;
+  //
+  // Every candidate is a prefix of `args` ending at a space (or at the end),
+  // so it is tested in place rather than sliced out. Slicing each one and
+  // regex-testing it made this quadratic in argv length: the probe parses
+  // every process on the Mac every two seconds, and browser and Electron
+  // helpers carry kilobytes of flags, which made this the larger half of a
+  // tick's synchronous work on the shared event loop.
+  //
+  // The walk is plain `charCodeAt`, not `lastIndexOf`/`indexOf`/`endsWith`:
+  // on the strings a parsed `ps` dump yields (slices of one large stdout),
+  // V8 made those builtins cost more than the slicing they were meant to
+  // avoid — measured 0.8s a pass on a real 1,861-process snapshot.
+  for (let end = args.length; end > 0; end = previousSpace(args, end)) {
+    if (isToolchainBasenameAt(args, end)) return args.slice(0, end);
     // Xcode.app itself — but not an argument naming it (`open …/Xcode`).
-    if (XCODE_APP_RE.test(candidate) && !candidate.includes(" /")) return candidate;
+    if (endsWithAt(args, end, XCODE_APP_SUFFIX) && !hasPathArgumentBefore(args, end)) {
+      return args.slice(0, end);
+    }
   }
   return first;
 }
+
+const SPACE = 32;
+
+/** The index of the last space before `end`, or -1. */
+function previousSpace(args: string, end: number): number {
+  let index = end - 1;
+  while (index >= 0 && args.charCodeAt(index) !== SPACE) index -= 1;
+  return index;
+}
+
+/** `args.slice(0, end).includes(" /")`. Reached only for an Xcode.app path. */
+function hasPathArgumentBefore(args: string, end: number): boolean {
+  for (let index = 0; index + 1 < end; index++) {
+    if (args.charCodeAt(index) === SPACE && args.charCodeAt(index + 1) === SLASH) return true;
+  }
+  return false;
+}
+
+/** What `XCODE_APP_RE` matches, for testing a prefix in place. */
+const XCODE_APP_SUFFIX = ".app/Contents/MacOS/Xcode";
+
+/** `args.slice(0, end).endsWith(suffix)`, compared in place (see `argv0`). */
+function endsWithAt(args: string, end: number, suffix: string): boolean {
+  const start = end - suffix.length;
+  if (start < 0) return false;
+  for (let index = suffix.length - 1; index >= 0; index--) {
+    if (args.charCodeAt(start + index) !== suffix.charCodeAt(index)) return false;
+  }
+  return true;
+}
+
+/** The longest name in `TOOLCHAIN_BINARIES`; nothing longer can be one. */
+const TOOLCHAIN_NAME_MAX = Math.max(...[...TOOLCHAIN_BINARIES].map((name) => name.length));
+
+/**
+ * `TOOLCHAIN_BINARIES.has(basename(args.slice(0, end)))`, without the slice,
+ * and without scanning back further than the longest toolchain name.
+ */
+function isToolchainBasenameAt(args: string, end: number): boolean {
+  let stop = end;
+  if (stop > 0 && args.charCodeAt(stop - 1) === SLASH) stop -= 1;
+  let start = stop;
+  while (start > 0 && args.charCodeAt(start - 1) !== SLASH) {
+    if (stop - start >= TOOLCHAIN_NAME_MAX) return false;
+    start -= 1;
+  }
+  return TOOLCHAIN_BINARIES.has(args.slice(start, stop));
+}
+
+const SLASH = 47;
 
 export function basename(path: string): string {
   const trimmed = path.endsWith("/") ? path.slice(0, -1) : path;

@@ -20,12 +20,12 @@
  * is actually building, and disappears the moment nothing is.
  */
 
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_lazy } from "@get-bb/plugin-sdk/app";
 
 import "./app.css";
 
 import { XcodeActivityBanner } from "./app/ActivityBanner";
-import { PanelHeader, PanelRoot } from "./app/PanelRoot";
+import { PanelHeader } from "./app/PanelHeader";
 import {
   XcodeThreadRowBadge,
   useXcodeThreadRowMetadata,
@@ -34,8 +34,21 @@ import {
 import { StillsDirective } from "./app/sim/StillsDirective";
 import { ActivityBanner as SimulatorBanner } from "./app/sim/ActivityBanner";
 import { ServerConfirm } from "./app/sim/ServerConfirm";
-import { ThreadSimulator } from "./app/sim/ThreadSimulator";
 import { PANEL_PATH } from "./app/sim/route";
+
+/**
+ * The nav panel body and the thread's simulator tab load from their own
+ * chunks. They are most of the UI code (history, trends, run detail, the live
+ * stream and its controls) and most sessions never open them, while every bb
+ * window evaluates the startup bundle. bb preloads lazy chunks once startup
+ * settles, so by the time either surface opens its chunk is usually there.
+ */
+const PanelRoot = experimental_lazy(() =>
+  import("./app/PanelRoot").then((module) => ({ default: module.PanelRoot })),
+);
+const ThreadSimulator = experimental_lazy(() =>
+  import("./app/sim/ThreadSimulator").then((module) => ({ default: module.ThreadSimulator })),
+);
 
 const SIMULATOR_TAB = {
   id: "simulator",

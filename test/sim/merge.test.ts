@@ -13,6 +13,7 @@ import {
   V3_MIGRATIONS_START,
   V4_MIGRATIONS_START,
   V5_MIGRATIONS_START,
+  V6_MIGRATIONS_START,
 } from "../../src/store.js";
 import { MIGRATIONS as SIMULATOR_MIGRATIONS } from "../../src/sim/store.js";
 import { SETTINGS_DESCRIPTORS as SIMULATOR_SETTINGS } from "../../src/sim/settings.js";
@@ -48,7 +49,9 @@ describe("the two halves share one plugin", () => {
     expect(MIGRATIONS[46]).toContain("test_case_run_status_idx");
     expect(MIGRATIONS[47]).toContain("seen_artifact_seen_at_idx");
     expect(MIGRATIONS[48]).toContain("run_project_started_idx");
-    expect(MIGRATIONS).toHaveLength(49);
+    expect(V6_MIGRATIONS_START).toBe(49);
+    expect(MIGRATIONS[49]).toContain("run_thread_started_idx");
+    expect(MIGRATIONS).toHaveLength(50);
   });
 
   it("keeps every migration to a single statement", () => {
