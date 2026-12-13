@@ -225,6 +225,14 @@ export const MIGRATIONS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS test_case_run_status_idx ON test_case (run_id, status)`,
   `CREATE INDEX IF NOT EXISTS seen_artifact_seen_at_idx ON seen_artifact (seen_at)`,
   `CREATE INDEX IF NOT EXISTS run_project_started_idx ON run (project_id, started_at DESC)`,
+
+  // ---- v6: per-thread history in order -------------------------------------
+  /**
+   * A thread's newest runs without reading all of them. The sidebar asks for
+   * the latest few runs of up to 200 threads after every change; through
+   * `run_thread_idx` alone that meant every run each thread ever had.
+   */
+  `CREATE INDEX IF NOT EXISTS run_thread_started_idx ON run (thread_id, started_at DESC) WHERE thread_id IS NOT NULL`,
 ];
 
 /** Where the tracker's v3 statements start; asserted by the merge test. */
@@ -233,6 +241,8 @@ export const V3_MIGRATIONS_START = 39;
 export const V4_MIGRATIONS_START = 42;
 /** Where the tracker's v5 statements start; asserted by the merge test. */
 export const V5_MIGRATIONS_START = 46;
+/** Where the tracker's v6 statements start; asserted by the merge test. */
+export const V6_MIGRATIONS_START = 49;
 
 /** Upper bound on how far back a candidate run can start relative to an artifact. */
 const MAX_CANDIDATE_WINDOW_MS = 12 * 3_600_000;
@@ -832,27 +842,40 @@ export class Store {
   /**
    * Top recent non-noise runs for a batch of thread ids, active runs first.
    *
-   * Uses a single `json_each(?)` statement so sidebar status lookups stay one
-   * cached prepared query regardless of how many threads are visible.
+   * Per thread: its running or finishing runs, newest first, then its newest
+   * settled ones, `perThread` in all; every thread's rows together, newest
+   * first. The open runs come from the handful `listUnresolved` holds and the
+   * settled ones from `run_thread_started_idx` with a LIMIT, so a thread with
+   * a thousand runs costs what a thread with five does. A window function
+   * over `thread_id IN (...)` read every run of every visible thread, and the
+   * sidebar asks after every change.
    */
   listLatestRunsByThreads(threadIds: readonly string[], perThread = 5): Run[] {
     const unique = [...new Set(threadIds.filter((id) => id.length > 0))].slice(0, 200);
-    if (unique.length === 0) return [];
-    const rows = this.sql(
-      `SELECT * FROM (
-         SELECT r.*, ROW_NUMBER() OVER (
-           PARTITION BY r.thread_id
-           ORDER BY CASE WHEN r.status IN ('running','finishing') THEN 0 ELSE 1 END,
-                    r.started_at DESC
-         ) AS rn
-         FROM run r
-         WHERE r.thread_id IN (SELECT value FROM json_each(?))
-           AND r.kind NOT IN ('package','index')
-       )
-       WHERE rn <= ?
-       ORDER BY started_at DESC`,
-    ).all(JSON.stringify(unique), perThread) as RunRowRaw[];
-    return rows.map(toRun);
+    if (unique.length === 0 || perThread < 1) return [];
+    const open = new Map<string, Run[]>();
+    for (const run of this.listUnresolved()) {
+      if (!run.threadId || run.kind === "package" || run.kind === "index") continue;
+      const list = open.get(run.threadId);
+      if (list) list.push(run);
+      else open.set(run.threadId, [run]);
+    }
+    const settled = this.sql(
+      `SELECT * FROM run
+        WHERE thread_id = ? AND kind NOT IN ('package','index')
+          AND status NOT IN ('running','finishing')
+        ORDER BY started_at DESC LIMIT ?`,
+    );
+    const out: Run[] = [];
+    for (const threadId of unique) {
+      const running = (open.get(threadId) ?? []).slice(0, perThread);
+      out.push(...running);
+      const room = perThread - running.length;
+      if (room > 0) {
+        for (const row of settled.all(threadId, room) as RunRowRaw[]) out.push(toRun(row));
+      }
+    }
+    return out.sort((a, b) => b.startedAt - a.startedAt);
   }
 
   /**
